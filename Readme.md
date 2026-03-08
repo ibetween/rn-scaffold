@@ -1,5 +1,7 @@
 # React Native Scaffold
 
+Current template baseline: React Native `0.84.1`
+
 ## Included Features
 
 - **Organized Project Structure**: A structured directory for more streamlined development.
@@ -57,7 +59,7 @@ Ensure "Cookiecutter" is installed on your system. If not available, please inst
     - Navigate to the directory where you want to create your new React Native project.
     - Run the following command:
       ```bash
-      cookiecutter gh:james-chege/rn-scaffold
+      cookiecutter gh:IBetween/rn-scaffold
       ```
     - Provide the necessary inputs, including your project name.
 
@@ -68,6 +70,10 @@ Ensure "Cookiecutter" is installed on your system. If not available, please inst
 ### Overview
 
 This scaffold provides a foundational structure for your React Native projects, aiming to enhance your development efficiency.
+
+### Runtime Requirements
+
+- Node.js `>=20.19.4`
 
 ## Additional Configurations 
 

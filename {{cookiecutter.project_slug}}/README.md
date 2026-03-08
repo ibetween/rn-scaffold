@@ -14,6 +14,10 @@
 
 {{cookiecutter.project_description}}
 
+## Runtime Requirements
+
+- Node.js `>=20.19.4`
+
 ## Project Structure
 
     .
