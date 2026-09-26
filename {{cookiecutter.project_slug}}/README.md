@@ -16,7 +16,7 @@
 
 ## Runtime Requirements
 
-- Node.js `>=20.19.4`
+- Node.js `^20.19.4 || ^22.13.0 || ^24.3.0 || >=25.0.0`
 
 ## Project Structure
 
