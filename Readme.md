@@ -1,6 +1,6 @@
 # React Native Scaffold
 
-Current template baseline: React Native `0.85.2`
+Current template baseline: React Native `0.87.1`
 
 ## Included Features
 
@@ -73,7 +73,9 @@ This scaffold provides a foundational structure for your React Native projects, 
 
 ### Runtime Requirements
 
-- Node.js `^20.19.4 || ^22.13.0 || ^24.3.0 || >=25.0.0`
+- Node.js `^22.13.0 || ^24.3.0 || >=26.0.0`
+- JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
+- Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
 
 ## Additional Configurations 
 
