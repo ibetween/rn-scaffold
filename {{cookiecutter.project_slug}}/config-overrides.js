@@ -4,6 +4,15 @@ const path = require('path');
 const appDirectory = path.resolve(__dirname);
 module.exports = function override(config, {isServer}) {
   config.plugins.push(
+    new webpack.NormalModuleReplacementPlugin(
+      /^react-native-reanimated\/src\//,
+      resource => {
+        resource.request = resource.request.replace(
+          /^react-native-reanimated\/src\//,
+          'react-native-reanimated/lib/module/',
+        );
+      },
+    ),
     new webpack.DefinePlugin({
       'process.env.NODE_ENV': JSON.stringify(
         process.env.NODE_ENV || 'development',

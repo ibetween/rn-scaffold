@@ -147,7 +147,7 @@ To get started run:
 yarn web:start
 ```
 
-This will start a local development server so that you can iterate and preview your changes. Visit it at [localhost:8080](http://localhost:8080).
+This will start a local development server so that you can iterate and preview your changes. Visit it at [localhost:3000](http://localhost:3000) (or set `PORT` to override the port).
 
 To build the web version of the project you can run:
 

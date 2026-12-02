@@ -77,6 +77,16 @@ This scaffold provides a foundational structure for your React Native projects, 
 - JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
 - Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
 
+### Verifying Template Changes
+
+Run the repository verification harness from the repo root to generate a disposable app in `/tmp`, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render the React Native Web build and dev server in headless Chrome, verify live Metro bundling, and validate Android/iOS native configs:
+
+```sh
+.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all --source . --include-dev-server
+```
+
+Proof artifacts are written to `/tmp/rn-scaffold-evidence/<run-id>/` and survive scratch cleanup. See [`.agents/skills/verify-rn-scaffold/SKILL.md`](.agents/skills/verify-rn-scaffold/SKILL.md) and [`.agents/skills/verify-rn-scaffold/features/README.md`](.agents/skills/verify-rn-scaffold/features/README.md) for per-feature recipes and host prerequisites.
+
 ## Additional Configurations 
 
 ### **Icomoon Integration 🌔**
