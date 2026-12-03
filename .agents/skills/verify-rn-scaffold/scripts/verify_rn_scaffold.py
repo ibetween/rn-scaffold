@@ -8,6 +8,7 @@ import glob
 import http.server
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -15,19 +16,16 @@ import socket
 import socketserver
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
-REQUIRED_NODE_RANGES = ((22, 13, 0), (24, 3, 0), (26, 0, 0))
-EXPECTED_ANDROID_PLATFORM = "android-37"
 EXPECTED_ANDROID_BUILD_TOOLS = "37.0.0"
 EXPECTED_ANDROID_NDK = "27.1.12297006"
 EXPECTED_AUTOLINKED_DEPS = [
@@ -38,6 +36,8 @@ EXPECTED_AUTOLINKED_DEPS = [
     "react-native-vector-icons",
     "react-native-worklets",
 ]
+
+_PIDS_LOCK = threading.Lock()
 
 
 def utc_now() -> str:
@@ -56,6 +56,13 @@ def find_repo_root(start: Path) -> Path:
         ).is_dir():
             return candidate
     return current
+
+
+def default_android_abi() -> str:
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return "arm64-v8a"
+    return "x86_64"
 
 
 def run_cmd(
@@ -164,13 +171,145 @@ def find_playwright_python() -> str | None:
     return None
 
 
+def find_android_home() -> Path | None:
+    raw = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    if raw and Path(raw).is_dir():
+        return Path(raw)
+    default_sdk = Path.home() / "Library" / "Android" / "sdk"
+    if default_sdk.is_dir():
+        return default_sdk
+    return None
+
+
+def find_android_platform_37(android_home: Path | None) -> list[str]:
+    if not android_home:
+        return []
+    platforms_dir = android_home / "platforms"
+    if not platforms_dir.is_dir():
+        return []
+    return sorted(
+        p.name for p in platforms_dir.iterdir() if p.is_dir() and p.name.startswith("android-37")
+    )
+
+
+def find_android_emulator_bin(android_home: Path | None) -> Path | None:
+    if android_home:
+        candidate = android_home / "emulator" / "emulator"
+        if candidate.is_file():
+            return candidate
+    found = shutil.which("emulator")
+    return Path(found) if found else None
+
+
+def find_adb_bin(android_home: Path | None) -> str | None:
+    found = shutil.which("adb")
+    if found:
+        return found
+    if android_home:
+        candidate = android_home / "platform-tools" / "adb"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def list_android_avds(android_home: Path | None) -> list[str]:
+    emu_bin = find_android_emulator_bin(android_home)
+    if not emu_bin:
+        return []
+    res = run_cmd([str(emu_bin), "-list-avds"], timeout=20)
+    if res["exit_code"] != 0:
+        return []
+    avds = []
+    for line in res["stdout"].splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("INFO") and not stripped.startswith("WARNING"):
+            avds.append(stripped)
+    return avds
+
+
+def list_adb_devices(adb_bin: str | None) -> list[dict[str, str]]:
+    if not adb_bin:
+        return []
+    res = run_cmd([adb_bin, "devices"], timeout=20)
+    if res["exit_code"] != 0:
+        return []
+    devices: list[dict[str, str]] = []
+    for line in res["stdout"].splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) >= 2:
+            devices.append({"serial": parts[0], "state": parts[1]})
+    return devices
+
+
+def find_free_emulator_port(adb_bin: str | None) -> int:
+    used_serials = {d["serial"] for d in list_adb_devices(adb_bin)}
+    for port in range(5560, 5586, 2):
+        if f"emulator-{port}" in used_serials:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    raise RuntimeError("No free Android emulator console port found in 5560..5584")
+
+
+def list_available_ios_iphones() -> list[dict[str, Any]]:
+    if not shutil.which("xcrun"):
+        return []
+    res = run_cmd(["xcrun", "simctl", "list", "devices", "available", "--json"], timeout=30)
+    if res["exit_code"] != 0:
+        return []
+    try:
+        payload = json.loads(res["stdout"])
+    except json.JSONDecodeError:
+        return []
+
+    iphones: list[dict[str, Any]] = []
+    for runtime_id, devices in (payload.get("devices") or {}).items():
+        if "iOS-" not in runtime_id:
+            continue
+        match = re.search(r"iOS-(\d+)-(\d+)", runtime_id)
+        version_tuple = (int(match.group(1)), int(match.group(2))) if match else (0, 0)
+        for dev in devices:
+            if not dev.get("isAvailable", True):
+                continue
+            name = dev.get("name", "")
+            if "iPhone" not in name:
+                continue
+            iphones.append(
+                {
+                    "udid": dev["udid"],
+                    "name": name,
+                    "state": dev.get("state", "Shutdown"),
+                    "runtime": runtime_id,
+                    "version": version_tuple,
+                }
+            )
+    iphones.sort(key=lambda item: (item["version"], item["name"]), reverse=True)
+    return iphones
+
+
+def pick_ios_simulator(requested_udid: str | None = None) -> dict[str, Any] | None:
+    iphones = list_available_ios_iphones()
+    if not iphones:
+        return None
+    if requested_udid:
+        for dev in iphones:
+            if dev["udid"] == requested_udid:
+                return dev
+        return None
+    for dev in iphones:
+        if dev["state"] == "Booted":
+            return dev
+    return iphones[0]
+
+
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
-
-
-_PIDS_LOCK = threading.Lock()
 
 
 def pids_file(run_dir: Path) -> Path:
@@ -249,6 +388,57 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+
+
+def start_metro_and_prewarm(
+    app_dir: Path,
+    run_dir: Path,
+    platform_name: str,
+    log_path: Path,
+    label: str,
+) -> tuple[subprocess.Popen[Any], int, Any, dict[str, Any]]:
+    port = find_free_port()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fh = log_path.open("w", encoding="utf-8")
+    proc = subprocess.Popen(
+        ["yarn", "start", "--port", str(port)],
+        cwd=str(app_dir),
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    register_pid(run_dir, proc.pid, label, port)
+
+    info: dict[str, Any] = {"port": port, "ready": False}
+    for _ in range(60):
+        if proc.poll() is not None:
+            break
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=1) as resp:
+                body = resp.read().decode("utf-8", errors="replace").strip()
+                if resp.status == 200 and "packager-status:running" in body:
+                    info["ready"] = True
+                    info["status_body"] = body
+                    break
+        except Exception:
+            time.sleep(0.5)
+
+    if info["ready"]:
+        bundle_url = (
+            f"http://127.0.0.1:{port}/index.bundle"
+            f"?platform={platform_name}&dev=true&minify=false"
+        )
+        try:
+            with urllib.request.urlopen(bundle_url, timeout=90) as resp:
+                payload = resp.read()
+                info["prewarm_http_status"] = resp.status
+                info["prewarm_bytes"] = len(payload)
+                info["prewarm_ok"] = resp.status == 200 and len(payload) > 10000
+        except Exception as exc:
+            info["prewarm_ok"] = False
+            info["prewarm_error"] = str(exc)
+
+    return proc, port, log_fh, info
 
 
 def stage_clean_template(source_dir: Path, stage_dir: Path) -> dict[str, Any]:
@@ -376,43 +566,70 @@ def collect_host_checks() -> dict[str, Any]:
         if java_res and (java_res["stderr"] or java_res["stdout"])
         else None
     )
-    checks["java"] = {"ok": bool(java_path and java_res and java_res["exit_code"] == 0), "version": java_line}
+    checks["java"] = {
+        "ok": bool(java_path and java_res and java_res["exit_code"] == 0),
+        "version": java_line,
+    }
 
-    android_home_raw = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
-    if not android_home_raw:
-        default_sdk = Path.home() / "Library" / "Android" / "sdk"
-        if default_sdk.is_dir():
-            android_home_raw = str(default_sdk)
-    android_home = Path(android_home_raw) if android_home_raw else None
-    has_platform_37 = bool(
-        android_home and (android_home / "platforms" / EXPECTED_ANDROID_PLATFORM).is_dir()
-    )
+    android_home = find_android_home()
+    platforms_37 = find_android_platform_37(android_home)
     has_build_tools_37 = bool(
         android_home and (android_home / "build-tools" / EXPECTED_ANDROID_BUILD_TOOLS).is_dir()
     )
     has_ndk = bool(android_home and (android_home / "ndk" / EXPECTED_ANDROID_NDK).is_dir())
+    adb_bin = find_adb_bin(android_home)
+    emu_bin = find_android_emulator_bin(android_home)
+    avds = list_android_avds(android_home)
+    adb_devices = list_adb_devices(adb_bin)
     checks["android_sdk"] = {
-        "ok": has_platform_37 and has_build_tools_37,
+        "ok": bool(platforms_37) and has_build_tools_37,
         "android_home": str(android_home) if android_home else None,
-        "platform_37": has_platform_37,
+        "platforms_37": platforms_37,
         "build_tools_37_0_0": has_build_tools_37,
         "ndk_27_1_12297006": has_ndk,
+        "adb": adb_bin,
+        "emulator": str(emu_bin) if emu_bin else None,
+        "avds": avds,
+        "attached_devices": adb_devices,
+        "live_emulator_ready": bool(adb_bin and (avds or any(d["state"] == "device" for d in adb_devices))),
     }
 
     ruby_path = shutil.which("ruby")
     ruby_ver = run_cmd([ruby_path, "-v"])["stdout"].strip() if ruby_path else None
     checks["ruby"] = {"ok": bool(ruby_path), "version": ruby_ver}
 
+    pod_path = shutil.which("pod")
+    pod_res = run_cmd([pod_path, "--version"]) if pod_path else None
+    pod_ok = bool(pod_res and pod_res["exit_code"] == 0)
+    checks["cocoapods"] = {
+        "ok": pod_ok,
+        "path": pod_path,
+        "version": pod_res["stdout"].strip() if pod_ok and pod_res else None,
+        "stderr": pod_res["stderr"].strip() if pod_res and pod_res["stderr"].strip() else None,
+    }
+
     plutil_path = shutil.which("plutil")
     checks["plutil"] = {"ok": bool(plutil_path), "path": plutil_path}
 
     xcode_res = run_cmd(["xcodebuild", "-version"]) if shutil.which("xcodebuild") else None
     xcode_ok = bool(xcode_res and xcode_res["exit_code"] == 0)
+    iphones = list_available_ios_iphones() if xcode_ok else []
+    selected_sim = iphones[0] if iphones else None
     checks["xcode"] = {
         "ok": xcode_ok,
         "detail": (xcode_res["stdout"] or xcode_res["stderr"]).strip()
         if xcode_res
         else "xcodebuild not on PATH",
+        "available_iphones": len(iphones),
+        "default_simulator": {
+            "udid": selected_sim["udid"],
+            "name": selected_sim["name"],
+            "runtime": selected_sim["runtime"],
+            "state": selected_sim["state"],
+        }
+        if selected_sim
+        else None,
+        "live_simulator_ready": bool(xcode_ok and pod_ok and selected_sim),
     }
 
     pw_py = find_playwright_python()
@@ -928,21 +1145,21 @@ def cmd_metro(args: argparse.Namespace) -> int:
                     time.sleep(0.5)
 
             if metro_live["ready"]:
-                for platform in ("ios", "android"):
+                for platform_name in ("ios", "android"):
                     url = (
                         f"http://127.0.0.1:{metro_port}/index.bundle"
-                        f"?platform={platform}&dev=true&minify=false"
+                        f"?platform={platform_name}&dev=true&minify=false"
                     )
                     try:
                         with urllib.request.urlopen(url, timeout=90) as resp:
                             payload = resp.read()
-                            metro_live[f"{platform}_dev_bundle"] = {
+                            metro_live[f"{platform_name}_dev_bundle"] = {
                                 "http_status": resp.status,
                                 "bytes": len(payload),
                                 "passed": resp.status == 200 and len(payload) > 10000,
                             }
                     except Exception as exc:
-                        metro_live[f"{platform}_dev_bundle"] = {
+                        metro_live[f"{platform_name}_dev_bundle"] = {
                             "passed": False,
                             "error": str(exc),
                         }
@@ -981,60 +1198,7 @@ def cmd_metro(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "passed" else 1
 
 
-def cmd_native(args: argparse.Namespace) -> int:
-    run_dir = Path(args.run_dir).resolve()
-    meta = load_run_meta(run_dir)
-    app_dir = Path(meta["app_dir"])
-    slug = meta["project_slug"]
-    evidence_dir = Path(args.evidence_dir or meta["evidence_dir"]).resolve() / "native-builds"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-
-    host = collect_host_checks()
-
-    android_dir = app_dir / "android"
-    gradle_ver_res = run_cmd(["./gradlew", "--version"], cwd=android_dir, timeout=180)
-    write_command_log(evidence_dir / "gradle-version.log", gradle_ver_res)
-
-    gradle_tasks_res = run_cmd(
-        ["./gradlew", ":app:tasks", "--no-daemon", "--console=plain"],
-        cwd=android_dir,
-        timeout=300,
-    )
-    write_command_log(evidence_dir / "gradle-tasks.log", gradle_tasks_res)
-
-    android_apk: dict[str, Any]
-    if host["android_sdk"]["ok"]:
-        apk_res = run_cmd(
-            [
-                "./gradlew",
-                ":app:assembleDebug",
-                "--no-daemon",
-                "--console=plain",
-                "-Pandroid.builder.sdkDownload=false",
-            ],
-            cwd=android_dir,
-            timeout=600,
-        )
-        write_command_log(evidence_dir / "gradle-assemble-debug.log", apk_res)
-        apk_path = android_dir / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
-        android_apk = {
-            "status": "passed" if (apk_res["exit_code"] == 0 and apk_path.is_file()) else "failed",
-            "exit_code": apk_res["exit_code"],
-            "apk_exists": apk_path.is_file(),
-            "duration_seconds": apk_res["duration_seconds"],
-        }
-    else:
-        missing = []
-        if not host["android_sdk"]["platform_37"]:
-            missing.append(EXPECTED_ANDROID_PLATFORM)
-        if not host["android_sdk"]["build_tools_37_0_0"]:
-            missing.append(f"build-tools/{EXPECTED_ANDROID_BUILD_TOOLS}")
-        android_apk = {
-            "status": "verified-unreachable",
-            "attempted": "./gradlew :app:assembleDebug --no-daemon -Pandroid.builder.sdkDownload=false",
-            "unmet_prerequisite": f"Missing Android SDK components in {host['android_sdk']['android_home']}: {', '.join(missing)}",
-        }
-
+def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dict[str, Any]:
     ios_dir = app_dir / "ios"
     podfile_res = run_cmd(["ruby", "-c", str(ios_dir / "Podfile")], cwd=app_dir, timeout=30)
     write_command_log(evidence_dir / "ios-podfile-syntax.log", podfile_res)
@@ -1052,46 +1216,632 @@ def cmd_native(args: argparse.Namespace) -> int:
     app_delegate_text = (ios_dir / slug / "AppDelegate.swift").read_text(encoding="utf-8")
     app_delegate_ok = f'withModuleName: "{slug}"' in app_delegate_text
 
-    ios_native_build: dict[str, Any]
-    if host["xcode"]["ok"]:
-        ios_native_build = {
-            "status": "ready-for-manual-or-extended-run",
-            "detail": host["xcode"]["detail"],
-        }
-    else:
-        ios_native_build = {
-            "status": "verified-unreachable",
-            "attempted": "xcodebuild -version / bundle exec pod install / yarn ios",
-            "unmet_prerequisite": f"Full Xcode is not active ({host['xcode']['detail']})",
-        }
+    return {
+        "podfile_syntax_ok": podfile_res["exit_code"] == 0,
+        "info_plist_ok": plist_res["exit_code"] == 0,
+        "pbxproj_ok": pbx_res["exit_code"] == 0,
+        "app_delegate_module_ok": app_delegate_ok,
+        "passed": (
+            podfile_res["exit_code"] == 0
+            and plist_res["exit_code"] == 0
+            and pbx_res["exit_code"] == 0
+            and app_delegate_ok
+        ),
+    }
 
+
+def cmd_ios(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir).resolve()
+    meta = load_run_meta(run_dir)
+    app_dir = Path(meta["app_dir"])
+    slug = meta["project_slug"]
+    evidence_dir = Path(args.evidence_dir or meta["evidence_dir"]).resolve() / "ios-app"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    config_checks = verify_ios_config_files(app_dir, slug, evidence_dir)
+    host = collect_host_checks()
+
+    if not config_checks["passed"]:
+        result = {
+            "feature": "ios-app",
+            "status": "failed",
+            "checked_at": utc_now(),
+            "config_checks": config_checks,
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 1
+
+    sim = pick_ios_simulator(getattr(args, "ios_udid", None))
+    if not host["xcode"]["ok"] or not host["cocoapods"]["ok"] or sim is None:
+        reasons = []
+        if not host["xcode"]["ok"]:
+            reasons.append(f"Xcode unavailable ({host['xcode']['detail']})")
+        if not host["cocoapods"]["ok"]:
+            reasons.append("CocoaPods `pod --version` failed")
+        if sim is None:
+            reasons.append("No available iOS iPhone Simulator found")
+        result = {
+            "feature": "ios-app",
+            "status": "passed",
+            "checked_at": utc_now(),
+            "config_checks": config_checks,
+            "live_simulator": {
+                "status": "verified-unreachable",
+                "attempted": "pod install && xcodebuild -sdk iphonesimulator && xcrun simctl launch",
+                "unmet_prerequisite": "; ".join(reasons),
+            },
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 0
+
+    ios_dir = app_dir / "ios"
+    pod_res = run_cmd(["pod", "install"], cwd=ios_dir, timeout=300)
+    write_command_log(evidence_dir / "ios-pod-install.log", pod_res)
+    if pod_res["exit_code"] != 0:
+        result = {
+            "feature": "ios-app",
+            "status": "failed",
+            "checked_at": utc_now(),
+            "config_checks": config_checks,
+            "pod_install": {"exit_code": pod_res["exit_code"], "duration_seconds": pod_res["duration_seconds"]},
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 1
+
+    derived_dir = run_dir / "ios-derived"
+    udid = sim["udid"]
+    xcode_res = run_cmd(
+        [
+            "xcodebuild",
+            "-workspace",
+            f"ios/{slug}.xcworkspace",
+            "-scheme",
+            slug,
+            "-configuration",
+            "Debug",
+            "-sdk",
+            "iphonesimulator",
+            "-destination",
+            f"id={udid}",
+            "-derivedDataPath",
+            str(derived_dir),
+            "CODE_SIGNING_ALLOWED=NO",
+            "build",
+        ],
+        cwd=app_dir,
+        timeout=600,
+    )
+    write_command_log(evidence_dir / "ios-xcodebuild.log", xcode_res)
+
+    app_bundle = derived_dir / "Build" / "Products" / "Debug-iphonesimulator" / f"{slug}.app"
+    if xcode_res["exit_code"] != 0 or not app_bundle.is_dir():
+        result = {
+            "feature": "ios-app",
+            "status": "failed",
+            "checked_at": utc_now(),
+            "config_checks": config_checks,
+            "pod_install": {"exit_code": 0, "duration_seconds": pod_res["duration_seconds"]},
+            "xcodebuild": {
+                "exit_code": xcode_res["exit_code"],
+                "duration_seconds": xcode_res["duration_seconds"],
+                "app_bundle_exists": app_bundle.is_dir(),
+            },
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 1
+
+    bid_res = run_cmd(
+        ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", str(app_bundle / "Info.plist")],
+        timeout=15,
+    )
+    bundle_id = bid_res["stdout"].strip()
+
+    booted_by_us = sim["state"] != "Booted"
+    if booted_by_us:
+        run_cmd(["xcrun", "simctl", "boot", udid], timeout=60)
+    boot_status_res = run_cmd(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=180)
+    write_command_log(evidence_dir / "ios-sim-boot.log", boot_status_res)
+
+    metro_log_path = evidence_dir / "ios-metro.log"
+    metro_proc, metro_port, metro_log_fh, metro_info = start_metro_and_prewarm(
+        app_dir, run_dir, "ios", metro_log_path, "ios-metro-server"
+    )
+
+    live_info: dict[str, Any] = {
+        "simulator": {
+            "udid": udid,
+            "name": sim["name"],
+            "runtime": sim["runtime"],
+            "booted_by_run": booted_by_us,
+        },
+        "bundle_id": bundle_id,
+        "metro": metro_info,
+    }
+    try:
+        if not metro_info.get("ready") or not metro_info.get("prewarm_ok"):
+            live_info["status"] = "failed"
+            live_info["error"] = "Metro failed to start or prewarm iOS bundle"
+        else:
+            metro_log_fh.flush()
+            bundles_before = metro_log_path.read_text(encoding="utf-8", errors="replace").count("BUNDLE  ./index.js")
+
+            install_res = run_cmd(["xcrun", "simctl", "install", udid, str(app_bundle)], timeout=90)
+            launch_res = run_cmd(
+                [
+                    "xcrun",
+                    "simctl",
+                    "launch",
+                    udid,
+                    bundle_id,
+                    "-RCT_jsLocation",
+                    f"127.0.0.1:{metro_port}",
+                ],
+                timeout=60,
+            )
+            write_command_log(evidence_dir / "ios-sim-launch.log", launch_res)
+
+            pid_match = re.search(r":\s*(\d+)", launch_res["stdout"])
+            app_pid = int(pid_match.group(1)) if pid_match else None
+
+            sim_fetched_bundle = False
+            for _ in range(40):
+                metro_log_fh.flush()
+                count_now = metro_log_path.read_text(encoding="utf-8", errors="replace").count("BUNDLE  ./index.js")
+                if count_now > bundles_before:
+                    sim_fetched_bundle = True
+                    time.sleep(3)
+                    break
+                time.sleep(0.5)
+
+            app_alive = bool(app_pid and is_pid_alive(app_pid))
+            screenshot_path = evidence_dir / "ios-simulator.png"
+            shot_res = run_cmd(
+                ["xcrun", "simctl", "io", udid, "screenshot", str(screenshot_path)],
+                timeout=30,
+            )
+
+            sim_log_res = run_cmd(
+                [
+                    "xcrun",
+                    "simctl",
+                    "spawn",
+                    udid,
+                    "log",
+                    "show",
+                    "--last",
+                    "45s",
+                    "--style",
+                    "compact",
+                    "--predicate",
+                    f'process == "{slug}"',
+                ],
+                timeout=30,
+            )
+            write_command_log(evidence_dir / "ios-sim-app.log", sim_log_res)
+            fatal_markers = [
+                marker
+                for marker in ("No script URL provided", "RCTFatal", "Unhandled JS Exception")
+                if marker in sim_log_res["stdout"]
+            ]
+
+            live_ok = (
+                install_res["exit_code"] == 0
+                and launch_res["exit_code"] == 0
+                and sim_fetched_bundle
+                and app_alive
+                and shot_res["exit_code"] == 0
+                and screenshot_path.is_file()
+                and screenshot_path.stat().st_size > 10000
+                and not fatal_markers
+            )
+            live_info.update(
+                {
+                    "status": "passed" if live_ok else "failed",
+                    "app_pid": app_pid,
+                    "app_alive_after_render": app_alive,
+                    "simulator_fetched_metro_bundle": sim_fetched_bundle,
+                    "fatal_log_markers": fatal_markers,
+                    "screenshot": str(screenshot_path) if screenshot_path.is_file() else None,
+                }
+            )
+    finally:
+        run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=20)
+        if booted_by_us:
+            run_cmd(["xcrun", "simctl", "shutdown", udid], timeout=30)
+        terminate_process_group(metro_proc.pid, metro_proc)
+        unregister_pid(run_dir, metro_proc.pid)
+        metro_log_fh.close()
+
+    overall_ok = live_info.get("status") == "passed"
+    result = {
+        "feature": "ios-app",
+        "status": "passed" if overall_ok else "failed",
+        "checked_at": utc_now(),
+        "config_checks": config_checks,
+        "pod_install": {"exit_code": 0, "duration_seconds": pod_res["duration_seconds"]},
+        "xcodebuild": {
+            "exit_code": 0,
+            "duration_seconds": xcode_res["duration_seconds"],
+            "app_bundle": str(app_bundle),
+        },
+        "live_simulator": live_info,
+    }
+    write_json(evidence_dir / "result.json", result)
+    print(json.dumps(result, indent=2))
+    return 0 if overall_ok else 1
+
+
+def cmd_android(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir).resolve()
+    meta = load_run_meta(run_dir)
+    app_dir = Path(meta["app_dir"])
+    slug = meta["project_slug"]
+    package_name = f"com.{slug}"
+    evidence_dir = Path(args.evidence_dir or meta["evidence_dir"]).resolve() / "android-app"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    host = collect_host_checks()
+    android_dir = app_dir / "android"
+    android_home = find_android_home()
+    gradle_env = {"ANDROID_HOME": str(android_home), "ANDROID_SDK_ROOT": str(android_home)} if android_home else None
+
+    gradle_ver_res = run_cmd(["./gradlew", "--version"], cwd=android_dir, env=gradle_env, timeout=180)
+    write_command_log(evidence_dir / "gradle-version.log", gradle_ver_res)
+
+    gradle_tasks_res = run_cmd(
+        ["./gradlew", ":app:tasks", "--no-daemon", "--console=plain"],
+        cwd=android_dir,
+        env=gradle_env,
+        timeout=300,
+    )
+    write_command_log(evidence_dir / "gradle-tasks.log", gradle_tasks_res)
+
+    if gradle_ver_res["exit_code"] != 0 or gradle_tasks_res["exit_code"] != 0:
+        result = {
+            "feature": "android-app",
+            "status": "failed",
+            "checked_at": utc_now(),
+            "gradle_version_ok": gradle_ver_res["exit_code"] == 0,
+            "gradle_tasks_ok": gradle_tasks_res["exit_code"] == 0,
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 1
+
+    if not host["android_sdk"]["ok"]:
+        missing = []
+        if not host["android_sdk"]["platforms_37"]:
+            missing.append("platforms;android-37.0")
+        if not host["android_sdk"]["build_tools_37_0_0"]:
+            missing.append(f"build-tools;{EXPECTED_ANDROID_BUILD_TOOLS}")
+        result = {
+            "feature": "android-app",
+            "status": "passed",
+            "checked_at": utc_now(),
+            "gradle_version_ok": True,
+            "gradle_tasks_ok": True,
+            "assemble_debug": {
+                "status": "verified-unreachable",
+                "attempted": "./gradlew :app:assembleDebug --no-daemon -Pandroid.builder.sdkDownload=false",
+                "unmet_prerequisite": f"Missing Android SDK packages in {host['android_sdk']['android_home']}: {', '.join(missing)}",
+            },
+            "live_emulator": {
+                "status": "verified-unreachable",
+                "attempted": "adb install app-debug.apk && adb shell am start",
+                "unmet_prerequisite": "Depends on Android SDK 37.0 debug APK build",
+            },
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 0
+
+    abi = getattr(args, "android_abi", None) or default_android_abi()
+    gradle_cmd = [
+        "./gradlew",
+        ":app:assembleDebug",
+        "--no-daemon",
+        "--console=plain",
+        "-Pandroid.builder.sdkDownload=false",
+    ]
+    if abi != "all":
+        gradle_cmd.append(f"-PreactNativeArchitectures={abi}")
+
+    apk_res = run_cmd(gradle_cmd, cwd=android_dir, env=gradle_env, timeout=600)
+    write_command_log(evidence_dir / "gradle-assemble-debug.log", apk_res)
+    apk_path = android_dir / "app" / "build" / "outputs" / "apk" / "debug" / "app-debug.apk"
+    if apk_res["exit_code"] != 0 or not apk_path.is_file():
+        result = {
+            "feature": "android-app",
+            "status": "failed",
+            "checked_at": utc_now(),
+            "gradle_version_ok": True,
+            "gradle_tasks_ok": True,
+            "assemble_debug": {
+                "status": "failed",
+                "abi": abi,
+                "exit_code": apk_res["exit_code"],
+                "duration_seconds": apk_res["duration_seconds"],
+                "apk_exists": apk_path.is_file(),
+            },
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 1
+
+    adb_bin = host["android_sdk"]["adb"]
+    emu_bin = find_android_emulator_bin(android_home)
+    requested_serial = getattr(args, "android_serial", None)
+    requested_avd = getattr(args, "android_avd", None)
+    avds = host["android_sdk"]["avds"]
+    attached_online = [d["serial"] for d in host["android_sdk"]["attached_devices"] if d["state"] == "device"]
+
+    serial: str | None = requested_serial or (attached_online[0] if attached_online else None)
+    avd_to_boot: str | None = None
+    if not serial:
+        if requested_avd:
+            avd_to_boot = requested_avd if requested_avd in avds else None
+        elif avds:
+            avd_to_boot = avds[0]
+
+    if not adb_bin or (not serial and (not emu_bin or not avd_to_boot)):
+        result = {
+            "feature": "android-app",
+            "status": "passed",
+            "checked_at": utc_now(),
+            "gradle_version_ok": True,
+            "gradle_tasks_ok": True,
+            "assemble_debug": {
+                "status": "passed",
+                "abi": abi,
+                "apk_bytes": apk_path.stat().st_size,
+                "duration_seconds": apk_res["duration_seconds"],
+            },
+            "live_emulator": {
+                "status": "verified-unreachable",
+                "attempted": "emulator -avd <name> -no-window && adb install app-debug.apk",
+                "unmet_prerequisite": "No online ADB device or configured AVD found (create one with avdmanager create avd)",
+            },
+        }
+        write_json(evidence_dir / "result.json", result)
+        print(json.dumps(result, indent=2))
+        return 0
+
+    emu_proc: subprocess.Popen[Any] | None = None
+    emu_log_fh: Any = None
+    booted_by_us = False
+    metro_proc: subprocess.Popen[Any] | None = None
+    metro_log_fh: Any = None
+
+    live_info: dict[str, Any] = {}
+    try:
+        if avd_to_boot and not serial:
+            emu_port = find_free_emulator_port(adb_bin)
+            serial = f"emulator-{emu_port}"
+            booted_by_us = True
+            emu_log_path = evidence_dir / "android-emulator.log"
+            emu_log_fh = emu_log_path.open("w", encoding="utf-8")
+            emu_proc = subprocess.Popen(
+                [
+                    str(emu_bin),
+                    "-avd",
+                    avd_to_boot,
+                    "-port",
+                    str(emu_port),
+                    "-no-window",
+                    "-no-audio",
+                    "-no-boot-anim",
+                    "-no-snapshot-save",
+                ],
+                env={**os.environ, **(gradle_env or {})},
+                stdout=emu_log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            register_pid(run_dir, emu_proc.pid, f"android-emulator-{avd_to_boot}", emu_port)
+
+        metro_log_path = evidence_dir / "android-metro.log"
+        metro_proc, metro_port, metro_log_fh, metro_info = start_metro_and_prewarm(
+            app_dir, run_dir, "android", metro_log_path, "android-metro-server"
+        )
+        live_info.update(
+            {
+                "serial": serial,
+                "avd": avd_to_boot,
+                "booted_by_run": booted_by_us,
+                "metro": metro_info,
+            }
+        )
+
+        run_cmd([adb_bin, "-s", serial, "wait-for-device"], timeout=120)
+        booted = False
+        for _ in range(120):
+            prop = run_cmd([adb_bin, "-s", serial, "shell", "getprop", "sys.boot_completed"], timeout=15)
+            if prop["stdout"].strip() == "1":
+                booted = True
+                break
+            time.sleep(1)
+
+        if not booted or not metro_info.get("ready") or not metro_info.get("prewarm_ok"):
+            live_info["status"] = "failed"
+            live_info["booted"] = booted
+        else:
+            rev_res = run_cmd([adb_bin, "-s", serial, "reverse", f"tcp:{metro_port}", f"tcp:{metro_port}"], timeout=20)
+            install_res = run_cmd([adb_bin, "-s", serial, "install", "-r", str(apk_path)], timeout=120)
+            prefs_xml = (
+                '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n'
+                f'<map><string name="debug_http_host">localhost:{metro_port}</string></map>\n'
+            )
+            prefs_proc = subprocess.run(
+                [
+                    adb_bin,
+                    "-s",
+                    serial,
+                    "shell",
+                    f"run-as {package_name} sh -c 'mkdir -p shared_prefs && cat > shared_prefs/{package_name}_preferences.xml'",
+                ],
+                input=prefs_xml,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=20,
+            )
+            prefs_check = run_cmd(
+                [adb_bin, "-s", serial, "shell", f"run-as {package_name} cat shared_prefs/{package_name}_preferences.xml"],
+                timeout=15,
+            )
+            prefs_ok = prefs_proc.returncode == 0 and f"localhost:{metro_port}" in prefs_check["stdout"]
+            live_info["debug_http_host_configured"] = prefs_ok
+            run_cmd([adb_bin, "-s", serial, "shell", "am", "force-stop", package_name], timeout=20)
+            start_res = run_cmd(
+                [adb_bin, "-s", serial, "shell", "am", "start", "-W", "-n", f"{package_name}/.MainActivity"],
+                timeout=30,
+            )
+            write_command_log(evidence_dir / "android-launch.log", start_res)
+
+            ui_xml_path = evidence_dir / "android-ui.xml"
+            text_nodes: list[str] = []
+            for _ in range(30):
+                run_cmd([adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"], timeout=20)
+                pull_res = run_cmd([adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)], timeout=20)
+                if pull_res["exit_code"] == 0 and ui_xml_path.is_file():
+                    try:
+                        tree = ET.parse(ui_xml_path)
+                        text_nodes = [
+                            node.attrib["text"]
+                            for node in tree.iter("node")
+                            if node.attrib.get("text")
+                        ]
+                    except ET.ParseError:
+                        text_nodes = []
+                    if any("Welcome to your brand new app!" in t for t in text_nodes):
+                        break
+                time.sleep(1)
+
+            pid_res = run_cmd([adb_bin, "-s", serial, "shell", "pidof", package_name], timeout=15)
+            app_pid = pid_res["stdout"].strip()
+
+            screenshot_path = evidence_dir / "android-emulator.png"
+            shot_proc = subprocess.run(
+                [adb_bin, "-s", serial, "exec-out", "screencap", "-p"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            if shot_proc.returncode == 0 and shot_proc.stdout:
+                screenshot_path.write_bytes(shot_proc.stdout)
+
+            has_header = any(t == "Your App" for t in text_nodes)
+            has_welcome = any("Welcome to your brand new app!" in t for t in text_nodes)
+            has_fa = any("\uf1a8" in t for t in text_nodes)
+            has_icomoon = any("\ue905" in t for t in text_nodes)
+            has_redbox = any("Unable to load script" in t for t in text_nodes)
+
+            live_ok = (
+                rev_res["exit_code"] == 0
+                and install_res["exit_code"] == 0
+                and start_res["exit_code"] == 0
+                and bool(app_pid)
+                and has_header
+                and has_welcome
+                and has_fa
+                and has_icomoon
+                and not has_redbox
+                and screenshot_path.is_file()
+                and screenshot_path.stat().st_size > 10000
+            )
+            live_info.update(
+                {
+                    "status": "passed" if live_ok else "failed",
+                    "app_pid": app_pid or None,
+                    "has_header": has_header,
+                    "has_welcome_text": has_welcome,
+                    "has_fontawesome_glyph": has_fa,
+                    "has_icomoon_glyph": has_icomoon,
+                    "has_redbox": has_redbox,
+                    "ui_text_nodes": text_nodes,
+                    "ui_xml": str(ui_xml_path) if ui_xml_path.is_file() else None,
+                    "screenshot": str(screenshot_path) if screenshot_path.is_file() else None,
+                }
+            )
+    finally:
+        if serial and adb_bin:
+            run_cmd([adb_bin, "-s", serial, "shell", "am", "force-stop", package_name], timeout=15)
+            if booted_by_us:
+                run_cmd([adb_bin, "-s", serial, "emu", "kill"], timeout=20)
+        if emu_proc is not None:
+            terminate_process_group(emu_proc.pid, emu_proc)
+            unregister_pid(run_dir, emu_proc.pid)
+        if emu_log_fh is not None:
+            emu_log_fh.close()
+        if metro_proc is not None:
+            terminate_process_group(metro_proc.pid, metro_proc)
+            unregister_pid(run_dir, metro_proc.pid)
+        if metro_log_fh is not None:
+            metro_log_fh.close()
+
+    overall_ok = live_info.get("status") == "passed"
+    result = {
+        "feature": "android-app",
+        "status": "passed" if overall_ok else "failed",
+        "checked_at": utc_now(),
+        "gradle_version_ok": True,
+        "gradle_tasks_ok": True,
+        "assemble_debug": {
+            "status": "passed",
+            "abi": abi,
+            "apk_bytes": apk_path.stat().st_size,
+            "duration_seconds": apk_res["duration_seconds"],
+        },
+        "live_emulator": live_info,
+    }
+    write_json(evidence_dir / "result.json", result)
+    print(json.dumps(result, indent=2))
+    return 0 if overall_ok else 1
+
+
+def cmd_native(args: argparse.Namespace) -> int:
+    run_dir = Path(args.run_dir).resolve()
+    meta = load_run_meta(run_dir)
+    app_dir = Path(meta["app_dir"])
+    slug = meta["project_slug"]
+    evidence_dir = Path(args.evidence_dir or meta["evidence_dir"]).resolve() / "native-configs"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    android_dir = app_dir / "android"
+    android_home = find_android_home()
+    gradle_env = {"ANDROID_HOME": str(android_home), "ANDROID_SDK_ROOT": str(android_home)} if android_home else None
+
+    gradle_ver_res = run_cmd(["./gradlew", "--version"], cwd=android_dir, env=gradle_env, timeout=180)
+    write_command_log(evidence_dir / "gradle-version.log", gradle_ver_res)
+    gradle_tasks_res = run_cmd(
+        ["./gradlew", ":app:tasks", "--no-daemon", "--console=plain"],
+        cwd=android_dir,
+        env=gradle_env,
+        timeout=300,
+    )
+    write_command_log(evidence_dir / "gradle-tasks.log", gradle_tasks_res)
+
+    ios_cfg = verify_ios_config_files(app_dir, slug, evidence_dir)
     checks_ok = (
         gradle_ver_res["exit_code"] == 0
         and gradle_tasks_res["exit_code"] == 0
-        and podfile_res["exit_code"] == 0
-        and plist_res["exit_code"] == 0
-        and pbx_res["exit_code"] == 0
-        and app_delegate_ok
-        and android_apk["status"] != "failed"
+        and ios_cfg["passed"]
     )
 
     result = {
-        "feature": "native-builds",
+        "feature": "native-configs",
         "status": "passed" if checks_ok else "failed",
         "checked_at": utc_now(),
         "android": {
             "gradle_version_ok": gradle_ver_res["exit_code"] == 0,
             "gradle_tasks_ok": gradle_tasks_res["exit_code"] == 0,
             "gradle_tasks_seconds": gradle_tasks_res["duration_seconds"],
-            "assemble_debug": android_apk,
         },
-        "ios": {
-            "podfile_syntax_ok": podfile_res["exit_code"] == 0,
-            "info_plist_ok": plist_res["exit_code"] == 0,
-            "pbxproj_ok": pbx_res["exit_code"] == 0,
-            "app_delegate_module_ok": app_delegate_ok,
-            "xcode_build": ios_native_build,
-        },
+        "ios": ios_cfg,
     }
     write_json(evidence_dir / "result.json", result)
     print(json.dumps(result, indent=2))
@@ -1134,12 +1884,11 @@ def cmd_all(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir or f"/tmp/rn-scaffold-verify-{run_id}").resolve()
     evidence_dir = Path(args.evidence_dir or f"/tmp/rn-scaffold-evidence/{run_id}").resolve()
 
-    selected = set(args.features.split(",")) if args.features else {
-        "toolchain",
-        "web",
-        "metro",
-        "native",
-    }
+    selected = (
+        {item.strip() for item in args.features.split(",") if item.strip()}
+        if args.features
+        else {"toolchain", "web", "metro", "ios", "android"}
+    )
 
     summary: dict[str, Any] = {
         "run_id": run_id,
@@ -1147,6 +1896,7 @@ def cmd_all(args: argparse.Namespace) -> int:
         "source": str(Path(args.source).resolve()),
         "run_dir": str(run_dir),
         "evidence_dir": str(evidence_dir),
+        "selected_features": sorted(selected),
         "steps": {},
     }
 
@@ -1208,6 +1958,32 @@ def cmd_all(args: argparse.Namespace) -> int:
                     "native",
                     cmd_native,
                     argparse.Namespace(run_dir=str(run_dir), evidence_dir=str(evidence_dir)),
+                )
+            )
+        if "ios" in selected:
+            parallel_tasks.append(
+                (
+                    "ios",
+                    cmd_ios,
+                    argparse.Namespace(
+                        run_dir=str(run_dir),
+                        evidence_dir=str(evidence_dir),
+                        ios_udid=args.ios_udid,
+                    ),
+                )
+            )
+        if "android" in selected:
+            parallel_tasks.append(
+                (
+                    "android",
+                    cmd_android,
+                    argparse.Namespace(
+                        run_dir=str(run_dir),
+                        evidence_dir=str(evidence_dir),
+                        android_abi=args.android_abi,
+                        android_avd=args.android_avd,
+                        android_serial=args.android_serial,
+                    ),
                 )
             )
 
@@ -1278,7 +2054,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_metro.add_argument("--evidence-dir")
     p_metro.set_defaults(func=cmd_metro)
 
-    p_native = sub.add_parser("native", help="Verify Android Gradle and iOS project files.")
+    p_ios = sub.add_parser("ios", help="Install pods, build for iOS Simulator, launch live, and screenshot.")
+    p_ios.add_argument("--run-dir", required=True)
+    p_ios.add_argument("--evidence-dir")
+    p_ios.add_argument("--ios-udid", help="Optional specific iOS Simulator UDID.")
+    p_ios.set_defaults(func=cmd_ios)
+
+    p_android = sub.add_parser("android", help="Build Android debug APK, launch on AVD/device, assert UI, and screenshot.")
+    p_android.add_argument("--run-dir", required=True)
+    p_android.add_argument("--evidence-dir")
+    p_android.add_argument("--android-abi", default=default_android_abi(), help="Target ABI (default host arch, or 'all').")
+    p_android.add_argument("--android-avd", help="Optional AVD name to boot headlessly.")
+    p_android.add_argument("--android-serial", help="Optional already-attached ADB serial.")
+    p_android.set_defaults(func=cmd_android)
+
+    p_native = sub.add_parser("native", help="Fast syntax/config-only check for Android Gradle and iOS files.")
     p_native.add_argument("--run-dir", required=True)
     p_native.add_argument("--evidence-dir")
     p_native.set_defaults(func=cmd_native)
@@ -1288,13 +2078,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--evidence-dir")
     p_clean.set_defaults(func=cmd_cleanup)
 
-    p_all = sub.add_parser("all", help="Run full verification pipeline and clean up scratch state.")
+    p_all = sub.add_parser("all", help="Run full verification pipeline (web + iOS + Android) and clean up.")
     p_all.add_argument("--source", default=default_source)
     p_all.add_argument("--run-id")
     p_all.add_argument("--run-dir")
     p_all.add_argument("--evidence-dir")
-    p_all.add_argument("--features", help="Comma-separated subset: toolchain,web,metro,native")
+    p_all.add_argument("--features", help="Comma-separated subset: toolchain,web,metro,ios,android,native")
     p_all.add_argument("--include-dev-server", action="store_true")
+    p_all.add_argument("--ios-udid")
+    p_all.add_argument("--android-abi", default=default_android_abi())
+    p_all.add_argument("--android-avd")
+    p_all.add_argument("--android-serial")
     p_all.add_argument("--sequential", action="store_true")
     p_all.add_argument("--keep-run-dir", action="store_true")
     p_all.add_argument("--project-name", default="Sample App")

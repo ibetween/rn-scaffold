@@ -1,11 +1,11 @@
 ---
 name: verify-rn-scaffold
-description: "Verify the rn-scaffold Cookiecutter React Native template (iOS, Android, and Web) end-to-end by generating an isolated project, installing dependencies with Yarn, running Jest/ESLint/TypeScript/autolinking checks, rendering the React Native Web app in headless Chrome, serving live Metro bundles, and validating native Gradle/iOS project files. Use when verifying React Native upgrades, template edits, Webpack/Metro/Babel changes, or before merging a PR in rn-scaffold."
+description: "Verify the rn-scaffold Cookiecutter React Native template end-to-end across Web, iOS Simulator, and Android Emulator: generate an isolated project, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render React Native Web in headless Chrome, serve live Metro bundles, build and launch on an iOS Simulator via CocoaPods/xcodebuild, and build and launch on a headless Android AVD via Gradle/ADB/UIAutomator. Use when verifying React Native upgrades, template edits, native config changes, or before merging a PR in rn-scaffold."
 ---
 
 # Verify rn-scaffold
 
-`rn-scaffold` is a Cookiecutter template that generates a React Native (`0.87.1`) project with Android, iOS, and React Native Web support. Never verify directly inside `{{cookiecutter.project_slug}}/` — always generate a disposable app in `/tmp/rn-scaffold-verify-<run-id>/`, drive the generated project the way a user does, keep proof artifacts in `/tmp/rn-scaffold-evidence/<run-id>/`, and tear down the scratch workspace afterwards.
+`rn-scaffold` is a Cookiecutter template that generates a React Native (`0.87.1`) project for Android, iOS, and React Native Web. Never verify directly inside `{{cookiecutter.project_slug}}/` — always generate a disposable app in `/tmp/rn-scaffold-verify-<run-id>/`, drive the generated project across Web, iOS Simulator, and Android Emulator, keep proof artifacts in `/tmp/rn-scaffold-evidence/<run-id>/`, and tear down the scratch workspace and any simulators/emulators or servers this run started.
 
 Read [`features/README.md`](./features/README.md) before driving specific journeys.
 
@@ -31,7 +31,11 @@ Ready means:
 - `yarn install` (using `.yarnrc.yml` `nodeLinker: node-modules`) exited `0` and populated `$RUN_DIR/sampleapp/node_modules/`.
 - `$RUN_DIR/run-meta.json` records the git revision, dirty status, React Native version, and app path.
 
-Short-lived servers started during verification (static web server, `yarn web:start`, and Metro `yarn start`) bind to ephemeral ports on `127.0.0.1` so multiple verification runs can execute side by side without port or directory collisions. Each spawned server PID is recorded in `$RUN_DIR/pids.json` and stopped before that command returns.
+Isolation:
+- Every Metro and web server binds to an ephemeral port on `127.0.0.1` (never default `8081` or `3000`).
+- Live iOS Simulator launches pass `-RCT_jsLocation 127.0.0.1:<port>` so the Debug app connects to that run's ephemeral Metro instance.
+- Live Android Emulator runs pick a free console port (`5560..5584`), boot headlessly (`-no-window -no-audio -no-boot-anim -no-snapshot-save`), wire `adb reverse tcp:<port> tcp:<port>`, and set `debug_http_host=localhost:<port>` in the app's `shared_prefs`.
+- Every spawned server and emulator PID is tracked in `$RUN_DIR/pids.json`.
 
 ## Doctor
 
@@ -44,19 +48,30 @@ Run the read-only health check before driving features (and after any unexpected
 ```
 
 Doctor checks:
-- Host tools: `cookiecutter`, `node` (`^22.13.0 || ^24.3.0 || >=26.0.0`), `yarn`, `java`, `ruby`, `plutil`, Playwright Python + headless Chrome (`/Applications/Google Chrome.app`), Android SDK (`platforms/android-37`, `build-tools/37.0.0`, `ndk/27.1.12297006`), and full Xcode (`xcodebuild -version`).
-- Generated instance (when `--run-dir` is passed): `run-meta.json`, generated `package.json`, `node_modules/`, source git revision, zero unrendered Cookiecutter markers, and any live PIDs owned by the run.
+- Host core tools: `cookiecutter`, `node` (`^22.13.0 || ^24.3.0 || >=26.0.0`), `yarn`, Playwright Python + headless Chrome (`/Applications/Google Chrome.app`).
+- Native iOS readiness: `xcodebuild -version`, `pod --version`, `ruby`, `plutil`, and available iPhone Simulators (`xcrun simctl list devices available --json`).
+- Native Android readiness: JDK 17 (`java -version`), `ANDROID_HOME` (`platforms/android-37*`, `build-tools/37.0.0`, `ndk/27.1.12297006`), `adb`, `emulator`, configured AVDs (`emulator -list-avds`), and attached devices.
+- Generated instance (when `--run-dir` is passed): `run-meta.json`, `package.json`, `node_modules/`, source git revision, zero unrendered markers, and any live PIDs owned by the run.
 
-Exit `0` means core prerequisites (`cookiecutter`, `node`, `yarn`, Playwright Chrome) and the generated instance are healthy. Missing Android SDK 37 or Xcode is reported explicitly in the JSON output so native compile steps report `verified-unreachable` instead of failing silently or claiming coverage.
+Exit `0` means core tools and the generated instance are healthy. Check `host.xcode.live_simulator_ready` and `host.android_sdk.live_emulator_ready` to confirm full native live runs are available on the host; missing native SDK/simulator prerequisites are reported honestly as `verified-unreachable`.
 
 ## Drive
 
-Run the full verification pipeline in one continuous pass (runs `launch`, `doctor`, `toolchain`, then `web`, `metro`, and `native` concurrently, then `cleanup`):
+Run the full cross-platform verification pipeline (runs `launch`, `doctor`, `toolchain`, then `web`, `metro`, `ios`, and `android` concurrently, then `cleanup`):
 
 ```bash
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all \
   --source . \
   --include-dev-server
+```
+
+Run a fast JS/web/config-only subset during tight iteration (skips native Xcode/APK compilation and emulator boot):
+
+```bash
+.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all \
+  --source . \
+  --include-dev-server \
+  --features toolchain,web,metro,native
 ```
 
 Or drive individual mapped features against a launched `$RUN_DIR`:
@@ -66,38 +81,41 @@ Or drive individual mapped features against a launched `$RUN_DIR`:
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py toolchain \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 
-# 2. React Native Web production build + live headless Chrome render (add --include-dev-server for yarn web:start)
+# 2. React Native Web production build + dev server live render in headless Chrome
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py web \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR" --include-dev-server
 
-# 3. Android/iOS production JS bundles + live Metro dev server (/status + dev bundles)
+# 3. Android/iOS production JS bundles + live Metro dev server
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py metro \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 
-# 4. Android Gradle 9.4.1 configuration/APK and iOS Podfile/pbxproj/Info.plist/AppDelegate checks
-.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py native \
+# 4. Native iOS: Podfile/plist/pbxproj checks, pod install, xcodebuild, live Simulator launch + screenshot
+.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py ios \
+  --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
+
+# 5. Native Android: Gradle 9.4.1, assembleDebug APK, headless AVD boot, live UIAutomator assertions + screenshot
+.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py android \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 ```
 
-Select a subset in `all` with `--features toolchain,web`, disable concurrency with `--sequential`, or retain `$RUN_DIR` for debugging with `--keep-run-dir`.
+Pass `--ios-udid <udid>`, `--android-avd <name>`, `--android-serial <serial>`, `--android-abi <abi|all>`, `--sequential`, or `--keep-run-dir` when targeting specific devices or debugging.
 
 ## Evidence
 
 Proof artifacts are written outside `$RUN_DIR` under `$EVIDENCE_DIR` (default `/tmp/rn-scaffold-evidence/<run-id>/`):
 
-- `doctor.json` — host tool versions, SDK availability, and generated instance revision.
-- `summary.json` — consolidated exit codes and timestamps (written by `all`).
+- `doctor.json`, `summary.json` — host readiness, git revision, and per-feature exit codes.
 - `template-generation/` — `cookiecutter.log`, `yarn-install.log`, `result.json`.
 - `toolchain-checks/` — `jest.log`, `eslint.log`, `tsc.log`, `rn_config.log`, `result.json`.
 - `web-app/` — `web-build.log`, `web-prod.png`, `web-prod.snapshot.txt`, plus `web-start.log`, `web-dev.png`, and `web-dev.snapshot.txt` when `--include-dev-server` is set, and `result.json`.
 - `metro-bundling/` — `bundle-android.log`, `bundle-ios.log`, `metro-server.log`, `result.json`.
-- `native-builds/` — `gradle-version.log`, `gradle-tasks.log`, optional `gradle-assemble-debug.log`, `ios-podfile-syntax.log`, `ios-info-plist.log`, `ios-pbxproj.log`, `result.json`.
+- `ios-app/` — `ios-podfile-syntax.log`, `ios-info-plist.log`, `ios-pbxproj.log`, `ios-pod-install.log`, `ios-xcodebuild.log`, `ios-sim-boot.log`, `ios-metro.log`, `ios-sim-launch.log`, `ios-sim-app.log`, `ios-simulator.png`, `result.json`.
+- `android-app/` — `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, `android-emulator.png`, `result.json`.
 
 Proof standards:
-- Drive real user entry points (`cookiecutter`, `yarn` scripts, live HTTP/Metro servers, real Chrome rendering) — never stub Webpack, Metro, or React Navigation.
-- Verify observable state and side effects: rendered DOM text, loaded `FontAwesome` and `Icomoon` `@font-face` fonts, screenshot + ARIA/text snapshot, zero uncaught page errors, non-empty bundle files, and exit codes.
-- Playwright launches Chrome with an isolated temporary user data directory (`channel="chrome"`, `headless=True`) and never touches any shared personal Chrome profile.
-- When native Android APK compilation or iOS Xcode builds cannot run on the host, record `verified-unreachable` with the attempted command and missing prerequisite; never claim full native build coverage from syntax/config checks alone.
+- Drive real user entry points across all three target platforms (`cookiecutter`, `yarn`, Chrome, iOS Simulator, Android Emulator) — never stub Webpack, Metro, Xcode, or Gradle.
+- Confirm observable end states: visible header (`Your App`), welcome text (`Welcome to your brand new app!`), FontAwesome (`\uf1a8`) and Icomoon (`\ue905`) icons, live process health, zero RedBox/fatal errors, and screenshots.
+- When host SDKs or virtual devices are absent, report `verified-unreachable` with the attempted command and missing prerequisite; never claim full native build or runtime coverage from syntax checks alone.
 
 ## Cleanup
 
@@ -109,11 +127,11 @@ Always clean up `$RUN_DIR` after both passing and failed runs:
   --evidence-dir "$EVIDENCE_DIR"
 ```
 
-Cleanup sends `SIGTERM` (then `SIGKILL` after 5 s) only to process groups recorded in `$RUN_DIR/pids.json` — never kills by process name — deletes `$RUN_DIR`, leaves `$EVIDENCE_DIR` intact, and fails if `$EVIDENCE_DIR` does not exist after teardown.
+Each platform command terminates only the servers, apps, simulators, and emulators it started. Cleanup sends `SIGTERM` (then `SIGKILL` after 5 s) only to process groups recorded in `$RUN_DIR/pids.json` — never kills by process name — removes `$RUN_DIR`, preserves `$EVIDENCE_DIR`, and fails if `$EVIDENCE_DIR` is missing after teardown.
 
 ## Helpers
 
-- [`scripts/verify_rn_scaffold.py`](./scripts/verify_rn_scaffold.py) — executable Python 3 harness (`chmod +x`) implementing `launch`, `doctor`, `toolchain`, `web`, `metro`, `native`, `cleanup`, and `all`.
-  - Runs with standard library Python 3 for all CLI/server checks and automatically discovers a Python binary with `playwright` installed (override with `PLAYWRIGHT_PYTHON=/path/to/python3`) for live Chrome checks.
+- [`scripts/verify_rn_scaffold.py`](./scripts/verify_rn_scaffold.py) — executable Python 3 harness (`chmod +x`) implementing `launch`, `doctor`, `toolchain`, `web`, `metro`, `ios`, `android`, `native`, `cleanup`, and `all`.
+  - Uses standard library Python 3 for all CLI, Metro, iOS Simulator, and Android Emulator checks, and automatically locates a Python interpreter with `playwright` installed (override with `PLAYWRIGHT_PYTHON=/path/to/python3`) for live Chrome checks.
   - Run `.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py --help` or `<subcommand> --help` for full flags.
-- [`features/README.md`](./features/README.md) — maintained user-facing feature map covering all five verification journeys.
+- [`features/README.md`](./features/README.md) — maintained user-facing feature map covering all six verification journeys.

@@ -79,13 +79,19 @@ This scaffold provides a foundational structure for your React Native projects, 
 
 ### Verifying Template Changes
 
-Run the repository verification harness from the repo root to generate a disposable app in `/tmp`, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render the React Native Web build and dev server in headless Chrome, verify live Metro bundling, and validate Android/iOS native configs:
+Run the repository verification harness from the repo root to generate a disposable app in `/tmp`, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render React Native Web in headless Chrome, verify live Metro bundling, build and launch on an iOS Simulator, and build and launch on a headless Android AVD:
 
 ```sh
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all --source . --include-dev-server
 ```
 
-Proof artifacts are written to `/tmp/rn-scaffold-evidence/<run-id>/` and survive scratch cleanup. See [`.agents/skills/verify-rn-scaffold/SKILL.md`](.agents/skills/verify-rn-scaffold/SKILL.md) and [`.agents/skills/verify-rn-scaffold/features/README.md`](.agents/skills/verify-rn-scaffold/features/README.md) for per-feature recipes and host prerequisites.
+For a faster JS/web/config-only pass without native compilation or virtual devices:
+
+```sh
+.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all --source . --include-dev-server --features toolchain,web,metro,native
+```
+
+Proof artifacts (logs, UI snapshots, and Web/iOS/Android screenshots) are written to `/tmp/rn-scaffold-evidence/<run-id>/` and survive scratch cleanup. See [`.agents/skills/verify-rn-scaffold/SKILL.md`](.agents/skills/verify-rn-scaffold/SKILL.md) and [`.agents/skills/verify-rn-scaffold/features/README.md`](.agents/skills/verify-rn-scaffold/features/README.md) for per-feature recipes and host prerequisites.
 
 ## Additional Configurations 
 
