@@ -1,3 +1,13 @@
 {
-  "extends": "@react-native/typescript-config/tsconfig.json"
+  "extends": "@react-native/typescript-config",
+  "compilerOptions": {
+    "paths": {
+      "@modules": ["./src/modules"],
+      "@screens": ["./src/screens"],
+      "@options": ["./src/options"],
+      "@store": ["./src/store"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["**/node_modules", "**/Pods"]
 }

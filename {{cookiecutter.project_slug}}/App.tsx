@@ -3,6 +3,8 @@ import {Provider} from 'react-redux';
 import 'react-native-gesture-handler';
 import {NavigationContainer} from '@react-navigation/native';
 import {createStackNavigator} from '@react-navigation/stack';
+import type {ParamListBase} from '@react-navigation/native';
+import type {StackScreenProps} from '@react-navigation/stack';
 import {configureStore, createReducer, combineReducers} from '@reduxjs/toolkit';
 
 import {screens} from '@screens';
@@ -13,15 +15,31 @@ const Stack = createStackNavigator();
 
 import {GlobalOptionsContext, OptionsContext, getOptions} from '@options';
 
-// eslint-disable-next-line no-shadow
-const getNavigation = (modules, screens, initialRoute) => {
+type ScreenProps = StackScreenProps<ParamListBase>;
+type NavigationModule = {
+  package: string;
+  value: {
+    title: string;
+    navigator: React.ComponentType<ScreenProps>;
+  };
+};
+type ModuleHook = {
+  name: string;
+  value: () => unknown;
+};
+
+const getNavigation = (
+  moduleEntries: NavigationModule[],
+  screenEntries: NavigationModule[],
+  initialRouteName: string,
+) => {
   const Navigation = () => {
-    const routes = modules.concat(screens).map(mod => {
+    const routes = moduleEntries.concat(screenEntries).map(mod => {
       const pakage = mod.package;
       const name = mod.value.title;
       const Navigator = mod.value.navigator;
       // eslint-disable-next-line react/no-unstable-nested-components
-      const Component = props => {
+      const Component = (props: ScreenProps) => {
         return (
           <OptionsContext.Provider value={getOptions(pakage)}>
             <Navigator {...props} />
@@ -36,7 +54,7 @@ const getNavigation = (modules, screens, initialRoute) => {
     return (
       <NavigationContainer>
         <Stack.Navigator
-          initialRouteName={initialRoute}
+          initialRouteName={initialRouteName}
           screenOptions={screenOptions}>
           {routes}
         </Stack.Navigator>
@@ -46,7 +64,7 @@ const getNavigation = (modules, screens, initialRoute) => {
   return Navigation;
 };
 
-const getStore = globalState => {
+const getStore = (globalState: Record<string, unknown>) => {
   const appReducer = createReducer(globalState, _ => {
     return globalState;
   });
@@ -68,8 +86,8 @@ const App = () => {
   const Navigation = getNavigation(modules, screens, initialRoute);
   const store = getStore(global);
 
-  let effects = {};
-  hooks.map(hook => {
+  let effects: Record<string, unknown> = {};
+  hooks.map((hook: ModuleHook) => {
     effects[hook.name] = hook.value();
   });
 

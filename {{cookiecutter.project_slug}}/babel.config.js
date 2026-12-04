@@ -14,6 +14,6 @@ module.exports = {
     ],
     'import-glob-meta',
     '@babel/plugin-proposal-export-namespace-from',
-    'react-native-reanimated/plugin', // react-native-reanimated/plugin has to be listed last.
+    'react-native-worklets/plugin', // The Worklets plugin must be listed last.
   ],
 };

@@ -4,6 +4,15 @@ const path = require('path');
 const appDirectory = path.resolve(__dirname);
 module.exports = function override(config, {isServer}) {
   config.plugins.push(
+    new webpack.NormalModuleReplacementPlugin(
+      /^react-native-reanimated\/src\//,
+      resource => {
+        resource.request = resource.request.replace(
+          /^react-native-reanimated\/src\//,
+          'react-native-reanimated/lib/module/',
+        );
+      },
+    ),
     new webpack.DefinePlugin({
       'process.env.NODE_ENV': JSON.stringify(
         process.env.NODE_ENV || 'development',
@@ -16,7 +25,18 @@ module.exports = function override(config, {isServer}) {
   config.resolve.plugins = config.resolve.plugins.filter(
     plugin => plugin.constructor.name !== 'ModuleScopePlugin',
   );
-  config.module.rules[1].oneOf[3].options.plugins.push('import-glob-meta');
+  const appBabelRule = config.module.rules
+    .find(rule => Array.isArray(rule.oneOf))
+    .oneOf.find(rule => rule.loader?.includes('babel-loader') && rule.include);
+  appBabelRule.include = [
+    path.resolve(appDirectory, 'src'),
+    path.resolve(appDirectory, 'App.tsx'),
+  ];
+  appBabelRule.options.plugins.push('import-glob-meta');
+  config.module.rules.push({
+    test: /\.m?js$/,
+    resolve: {fullySpecified: false},
+  });
   config.module.rules.push({
     test: /\.ttf$/,
     loader: 'file-loader',

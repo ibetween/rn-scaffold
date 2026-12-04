@@ -16,7 +16,24 @@
 
 ## Runtime Requirements
 
-- Node.js `>=20.19.4`
+- React Native `0.87.1`
+- Node.js `^22.13.0 || ^24.3.0 || >=26.0.0`
+- JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
+- Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
+
+## Install Dependencies
+
+Install dependencies with Yarn before starting Metro:
+
+```sh
+yarn install
+```
+
+The included Yarn configuration uses `node_modules`, which the native tooling requires.
+The existing Create React App web toolchain declares a TypeScript 3–4 peer dependency,
+while this React Native baseline uses TypeScript 6. Yarn reports this mismatch as a
+warning; npm's default dependency installation rejects it. The web toolchain remains
+on Create React App 5 until it is migrated separately.
 
 ## Project Structure
 
@@ -130,7 +147,7 @@ To get started run:
 yarn web:start
 ```
 
-This will start a local development server so that you can iterate and preview your changes. Visit it at [localhost:8080](http://localhost:8080).
+This will start a local development server so that you can iterate and preview your changes. Visit it at [localhost:3000](http://localhost:3000) (or set `PORT` to override the port).
 
 To build the web version of the project you can run:
 
