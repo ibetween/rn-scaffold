@@ -1,7 +1,7 @@
 import React from 'react';
 import {StyleSheet, View, Text} from 'react-native';
 
-import FontAwesomeIcon from 'react-native-vector-icons/dist/FontAwesome';
+import FontAwesomeIcon from '@react-native-vector-icons/fontawesome/static';
 import CustomIcon from '../utils/CutomIcon';
 
 const YourApp = () => {

@@ -1,6 +1,6 @@
 # React Native Scaffold
 
-Current template baseline: React Native `0.87.1`
+Current template baseline: React Native `0.88.1`
 
 ## Included Features
 
@@ -27,11 +27,9 @@ Current template baseline: React Native `0.87.1`
 ├── ios/                    
 ├── README.md
 ├── app.json
+├── index.html
 ├── package.json
-├── public/
-│   └── index.html
 ├── src/
-│   ├── App.js
 │   ├── index.js
 │   ├── __tests__/
 │   ├── assets/
@@ -40,6 +38,7 @@ Current template baseline: React Native `0.87.1`
 │   ├── screens/
 │   ├── store/
 │   └── utils/
+├── vite.config.js
 └── yarn.lock
 
 ```
@@ -109,19 +108,9 @@ Proof artifacts (logs, UI snapshots, and Web/iOS/Android screenshots) are writte
 #### **2. Updating the Font**:
 
 - Extract the downloaded font pack.
-- Replace the `Icomoon.ttf` in `src/assets/fonts` with the new file.
-- Update the `selection.json` file in `src/utils` with the new file.
-
-#### **iOS Configuration**:
-- Re-build the project to update the font.
-
-#### **Android Configuration**:
-
-1. **Place Font in Assets**:
-    - Replace the `Icomoon.ttf` in `android/app/src/main/assets/fonts` with the new file. If the `fonts` directory does not exist, create it.
-
-2. **Reference in Application**:
-    - Ensure the font family in your code corresponds to the font file name, excluding its extension, specifically 'Icomoon'.
+- Replace `src/assets/fonts/icomoon/icomoon.ttf` with the new font file (used automatically by Web, Android Gradle, and iOS CocoaPods via `@react-native-vector-icons/icomoon`).
+- Update `src/utils/selection.json` with the new selection file.
+- Re-run `cd ios && pod install` and rebuild native apps to bundle the updated font.
 
 #### **Usage in React Native Components**:
 

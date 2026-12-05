@@ -4,8 +4,8 @@ The iOS app journey proves that a generated project configures CocoaPods cleanly
 
 ## Sub-features
 
-- `ios-config` validates `ios/Podfile` Ruby syntax, `Info.plist` and `project.pbxproj` plist integrity, and `AppDelegate.swift` module registration.
-- `ios-pods` installs CocoaPods dependencies (`ReactNativeCore`, `ReactNativeDependencies`, Hermes, Codegen, and all six autolinked native libraries).
+- `ios-config` validates `ios/Podfile` Ruby syntax, `Info.plist` and `project.pbxproj` plist integrity, and `SceneDelegate.swift` module registration.
+- `ios-pods` installs CocoaPods dependencies (`ReactNativeCore`, `ReactNativeDependencies`, Hermes, Codegen, and all seven autolinked native libraries).
 - `ios-build` compiles `ios/<slug>.xcworkspace` for `iphonesimulator` using `xcodebuild`.
 - `ios-simulator-launch` boots an iPhone Simulator, connects to an isolated ephemeral-port Metro server via `-RCT_jsLocation`, launches the built `.app`, confirms zero fatal log errors, and captures a screenshot.
 

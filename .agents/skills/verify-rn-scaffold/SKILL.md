@@ -5,7 +5,7 @@ description: "Verify the rn-scaffold Cookiecutter React Native template end-to-e
 
 # Verify rn-scaffold
 
-`rn-scaffold` is a Cookiecutter template that generates a React Native (`0.87.1`) project for Android, iOS, and React Native Web. Never verify directly inside `{{cookiecutter.project_slug}}/` — always generate a disposable app in `/tmp/rn-scaffold-verify-<run-id>/`, drive the generated project across Web, iOS Simulator, and Android Emulator, keep proof artifacts in `/tmp/rn-scaffold-evidence/<run-id>/`, and tear down the scratch workspace and any simulators/emulators or servers this run started.
+`rn-scaffold` is a Cookiecutter template that generates a React Native (`0.88.1`) project for Android, iOS, and React Native Web (Vite). Never verify directly inside `{{cookiecutter.project_slug}}/` — always generate a disposable app in `/tmp/rn-scaffold-verify-<run-id>/`, drive the generated project across Web, iOS Simulator, and Android Emulator, keep proof artifacts in `/tmp/rn-scaffold-evidence/<run-id>/`, and tear down the scratch workspace and any simulators/emulators or servers this run started.
 
 Read [`features/README.md`](./features/README.md) before driving specific journeys.
 
@@ -29,10 +29,11 @@ Ready means:
 - `cookiecutter --no-input` exited `0` and produced `$RUN_DIR/sampleapp/`.
 - Zero unrendered `{{cookiecutter.*` or `{%` tokens remain in generated text files.
 - `yarn install` (using `.yarnrc.yml` `nodeLinker: node-modules`) exited `0` and populated `$RUN_DIR/sampleapp/node_modules/`.
+- Default `npm install --package-lock-only --no-audit --no-fund` exited `0` with no peer-dependency conflicts.
 - `$RUN_DIR/run-meta.json` records the git revision, dirty status, React Native version, and app path.
 
 Isolation:
-- Every Metro and web server binds to an ephemeral port on `127.0.0.1` (never default `8081` or `3000`).
+- Every Metro and web server binds to an ephemeral port on `127.0.0.1` (never default `8081` or `5173`).
 - Live iOS Simulator launches pass `-RCT_jsLocation 127.0.0.1:<port>` so the Debug app connects to that run's ephemeral Metro instance.
 - Live Android Emulator runs pick a free console port (`5560..5584`), boot headlessly (`-no-window -no-audio -no-boot-anim -no-snapshot-save`), wire `adb reverse tcp:<port> tcp:<port>`, and set `debug_http_host=localhost:<port>` in the app's `shared_prefs`.
 - Every spawned server and emulator PID is tracked in `$RUN_DIR/pids.json`.
