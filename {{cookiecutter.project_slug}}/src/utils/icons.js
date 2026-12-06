@@ -1,5 +1,5 @@
-import FontAwesome_ttf from 'react-native-vector-icons/Fonts/FontAwesome.ttf';
-import icomoon from '../assets/fonts/Icomoon.ttf';
+import FontAwesome_ttf from '@react-native-vector-icons/fontawesome/fonts/FontAwesome.ttf';
+import icomoon from '../assets/fonts/icomoon/icomoon.ttf';
 
 const IconsCSS = `
 @font-face {
@@ -8,7 +8,7 @@ const IconsCSS = `
 }
 @font-face {
   src: url(${icomoon});
-  font-family: Icomoon;
+  font-family: icomoon;
 }
 `;
 

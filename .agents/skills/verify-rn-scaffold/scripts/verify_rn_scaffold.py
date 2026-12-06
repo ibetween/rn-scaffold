@@ -29,11 +29,12 @@ from typing import Any
 EXPECTED_ANDROID_BUILD_TOOLS = "37.0.0"
 EXPECTED_ANDROID_NDK = "27.1.12297006"
 EXPECTED_AUTOLINKED_DEPS = [
+    "@react-native-vector-icons/fontawesome",
+    "@react-native-vector-icons/icomoon",
     "react-native-gesture-handler",
     "react-native-reanimated",
     "react-native-safe-area-context",
     "react-native-screens",
-    "react-native-vector-icons",
     "react-native-worklets",
 ]
 
@@ -758,6 +759,16 @@ def cmd_launch(args: argparse.Namespace) -> int:
     yarn_res = run_cmd(["yarn", "install"], cwd=app_dir, timeout=300)
     write_command_log(evidence_dir / "template-generation" / "yarn-install.log", yarn_res)
 
+    npm_check_dir = run_dir / ".npm-peer-check"
+    npm_check_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(app_dir / "package.json", npm_check_dir / "package.json")
+    npm_res = run_cmd(
+        ["npm", "install", "--package-lock-only", "--no-audit", "--no-fund"],
+        cwd=npm_check_dir,
+        timeout=180,
+    )
+    write_command_log(evidence_dir / "template-generation" / "npm-install-check.log", npm_res)
+
     meta = {
         "created_at": utc_now(),
         "run_dir": str(run_dir),
@@ -777,6 +788,7 @@ def cmd_launch(args: argparse.Namespace) -> int:
         if (
             cc_res["exit_code"] == 0
             and yarn_res["exit_code"] == 0
+            and npm_res["exit_code"] == 0
             and not unrendered
             and not leaked_paths
             and (app_dir / "node_modules").is_dir()
@@ -791,6 +803,8 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "cookiecutter_seconds": cc_res["duration_seconds"],
         "yarn_install_seconds": yarn_res["duration_seconds"],
         "yarn_install_exit_code": yarn_res["exit_code"],
+        "npm_peer_check_seconds": npm_res["duration_seconds"],
+        "npm_peer_check_exit_code": npm_res["exit_code"],
         "template_stage": stage_info,
     }
     write_json(evidence_dir / "template-generation" / "result.json", result)
@@ -904,6 +918,7 @@ Path(snapshot_path).write_text(
 )
 non_favicon_http_errors = [e for e in http_errors if not e["url"].endswith("/favicon.ico")]
 loaded_families = sorted({f["family"] for f in fonts if f["status"] == "loaded"})
+loaded_lower = {name.lower() for name in loaded_families}
 
 result = {
     "url": url,
@@ -919,7 +934,7 @@ result = {
     "has_welcome_text": "Welcome to your brand new app!" in body_text,
     "has_fontawesome_glyph": "\uf1a8" in body_text,
     "has_icomoon_glyph": "\ue905" in body_text,
-    "fonts_loaded": "FontAwesome" in loaded_families and "Icomoon" in loaded_families,
+    "fonts_loaded": "fontawesome" in loaded_lower and "icomoon" in loaded_lower,
 }
 result["passed"] = (
     result["has_header"]
@@ -958,7 +973,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     build_res = run_cmd(["yarn", "web:build"], cwd=app_dir, timeout=180)
     write_command_log(evidence_dir / "web-build.log", build_res)
-    build_dir = app_dir / "build"
+    build_dir = app_dir / "dist" if (app_dir / "dist" / "index.html").is_file() else app_dir / "build"
 
     result: dict[str, Any] = {
         "feature": "web-app",
@@ -966,6 +981,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         "web_build": {
             "exit_code": build_res["exit_code"],
             "duration_seconds": build_res["duration_seconds"],
+            "out_dir": build_dir.name,
             "index_html_exists": (build_dir / "index.html").is_file(),
         },
     }
@@ -1007,9 +1023,15 @@ def cmd_web(args: argparse.Namespace) -> int:
         dev_env = os.environ.copy()
         dev_env["BROWSER"] = "none"
         dev_env["PORT"] = str(dev_port)
+        is_vite = (app_dir / "vite.config.js").is_file() or (app_dir / "vite.config.ts").is_file()
+        dev_cmd = (
+            ["yarn", "web:start", "--host", "127.0.0.1", "--port", str(dev_port), "--strictPort"]
+            if is_vite
+            else ["yarn", "web:start"]
+        )
         with dev_log_path.open("w", encoding="utf-8") as log_fh:
             proc = subprocess.Popen(
-                ["yarn", "web:start"],
+                dev_cmd,
                 cwd=str(app_dir),
                 env=dev_env,
                 stdout=log_fh,
@@ -1213,19 +1235,23 @@ def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dic
     )
     write_command_log(evidence_dir / "ios-pbxproj.log", pbx_res)
 
-    app_delegate_text = (ios_dir / slug / "AppDelegate.swift").read_text(encoding="utf-8")
-    app_delegate_ok = f'withModuleName: "{slug}"' in app_delegate_text
+    scene_delegate_path = ios_dir / slug / "SceneDelegate.swift"
+    app_delegate_path = ios_dir / slug / "AppDelegate.swift"
+    entry_delegate = scene_delegate_path if scene_delegate_path.is_file() else app_delegate_path
+    delegate_text = entry_delegate.read_text(encoding="utf-8")
+    delegate_module_ok = f'withModuleName: "{slug}"' in delegate_text
 
     return {
         "podfile_syntax_ok": podfile_res["exit_code"] == 0,
         "info_plist_ok": plist_res["exit_code"] == 0,
         "pbxproj_ok": pbx_res["exit_code"] == 0,
-        "app_delegate_module_ok": app_delegate_ok,
+        "delegate_file": entry_delegate.name,
+        "app_delegate_module_ok": delegate_module_ok,
         "passed": (
             podfile_res["exit_code"] == 0
             and plist_res["exit_code"] == 0
             and pbx_res["exit_code"] == 0
-            and app_delegate_ok
+            and delegate_module_ok
         ),
     }
 
@@ -1705,8 +1731,21 @@ def cmd_android(args: argparse.Namespace) -> int:
             ui_xml_path = evidence_dir / "android-ui.xml"
             text_nodes: list[str] = []
             for _ in range(30):
-                run_cmd([adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"], timeout=20)
-                pull_res = run_cmd([adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)], timeout=20)
+                try:
+                    dump_res = run_cmd(
+                        [adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
+                        timeout=30,
+                    )
+                    if dump_res["exit_code"] != 0:
+                        time.sleep(1)
+                        continue
+                    pull_res = run_cmd(
+                        [adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)],
+                        timeout=20,
+                    )
+                except subprocess.TimeoutExpired:
+                    time.sleep(1)
+                    continue
                 if pull_res["exit_code"] == 0 and ui_xml_path.is_file():
                     try:
                         tree = ET.parse(ui_xml_path)

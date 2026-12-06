@@ -16,24 +16,22 @@
 
 ## Runtime Requirements
 
-- React Native `0.87.1`
+- React Native `0.88.1`
 - Node.js `^22.13.0 || ^24.3.0 || >=26.0.0`
 - JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
 - Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
 
 ## Install Dependencies
 
-Install dependencies with Yarn before starting Metro:
+Install dependencies with Yarn or npm before starting Metro:
 
 ```sh
 yarn install
+# OR
+npm install
 ```
 
-The included Yarn configuration uses `node_modules`, which the native tooling requires.
-The existing Create React App web toolchain declares a TypeScript 3–4 peer dependency,
-while this React Native baseline uses TypeScript 6. Yarn reports this mismatch as a
-warning; npm's default dependency installation rejects it. The web toolchain remains
-on Create React App 5 until it is migrated separately.
+The included `.yarnrc.yml` configures Yarn to use `node_modules`, which the native tooling requires.
 
 ## Project Structure
 
@@ -139,7 +137,7 @@ If you're having issues getting the above steps to work, see the [Troubleshootin
 
 ### Web
 
-You can build and deploy your React Native app in the web too!
+You can build and deploy your React Native app in the web too (powered by Vite + React Native Web)!
 
 To get started run:
 
@@ -147,12 +145,12 @@ To get started run:
 yarn web:start
 ```
 
-This will start a local development server so that you can iterate and preview your changes. Visit it at [localhost:3000](http://localhost:3000) (or set `PORT` to override the port).
+This will start a local Vite development server so that you can iterate and preview your changes. Visit it at [localhost:5173](http://localhost:5173) (or pass `--port <port>` to override the port).
 
-To build the web version of the project you can run:
+To build the production web bundle into `dist/`, run:
 
 ```sh
-yarn run web:build
+yarn web:build
 ```
 
 ### Testing

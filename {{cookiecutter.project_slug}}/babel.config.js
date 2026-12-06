@@ -13,7 +13,7 @@ module.exports = {
       },
     ],
     'import-glob-meta',
-    '@babel/plugin-proposal-export-namespace-from',
+    '@babel/plugin-transform-export-namespace-from',
     'react-native-worklets/plugin', // The Worklets plugin must be listed last.
   ],
 };
