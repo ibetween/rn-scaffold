@@ -1220,6 +1220,19 @@ def cmd_metro(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "passed" else 1
 
 
+def find_missing_scheme_targets(xcodeproj_dir: Path) -> list[str]:
+    pbxproj_text = (xcodeproj_dir / "project.pbxproj").read_text(encoding="utf-8")
+    defined_object_ids = set(re.findall(r"^\s*([0-9A-F]{24})\b[^=\n]*= \{", pbxproj_text, re.M))
+    own_container = f"container:{xcodeproj_dir.name}"
+    missing = []
+    for scheme_path in sorted((xcodeproj_dir / "xcshareddata" / "xcschemes").glob("*.xcscheme")):
+        for reference in ET.parse(scheme_path).iter("BuildableReference"):
+            blueprint_id = reference.get("BlueprintIdentifier")
+            if reference.get("ReferencedContainer") == own_container and blueprint_id not in defined_object_ids:
+                missing.append(f"{scheme_path.name}: {reference.get('BuildableName')} ({blueprint_id})")
+    return missing
+
+
 def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dict[str, Any]:
     ios_dir = app_dir / "ios"
     podfile_res = run_cmd(["ruby", "-c", str(ios_dir / "Podfile")], cwd=app_dir, timeout=30)
@@ -1235,6 +1248,8 @@ def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dic
     )
     write_command_log(evidence_dir / "ios-pbxproj.log", pbx_res)
 
+    missing_scheme_targets = find_missing_scheme_targets(ios_dir / f"{slug}.xcodeproj")
+
     scene_delegate_path = ios_dir / slug / "SceneDelegate.swift"
     app_delegate_path = ios_dir / slug / "AppDelegate.swift"
     entry_delegate = scene_delegate_path if scene_delegate_path.is_file() else app_delegate_path
@@ -1245,12 +1260,14 @@ def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dic
         "podfile_syntax_ok": podfile_res["exit_code"] == 0,
         "info_plist_ok": plist_res["exit_code"] == 0,
         "pbxproj_ok": pbx_res["exit_code"] == 0,
+        "missing_scheme_targets": missing_scheme_targets,
         "delegate_file": entry_delegate.name,
         "app_delegate_module_ok": delegate_module_ok,
         "passed": (
             podfile_res["exit_code"] == 0
             and plist_res["exit_code"] == 0
             and pbx_res["exit_code"] == 0
+            and not missing_scheme_targets
             and delegate_module_ok
         ),
     }

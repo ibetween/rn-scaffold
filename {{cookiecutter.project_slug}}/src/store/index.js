@@ -1,19 +1,18 @@
 import storeSlices from './*/*.slice.js';
 
-// Minimal check to see if imported slice has all properties of an actual slice
-const isValid = slice => {
-  const sliceProps = [
-    'actions',
-    'caseReducers',
-    'name',
-    'reducer',
-    'getInitialState',
-  ];
-  return Object.keys(slice).every(prop => sliceProps.includes(prop));
-};
+const REQUIRED_SLICE_PROPS = [
+  'actions',
+  'caseReducers',
+  'name',
+  'reducer',
+  'getInitialState',
+];
+
+export const isValidSlice = slice =>
+  REQUIRED_SLICE_PROPS.every(prop => prop in slice);
 
 export const slices = storeSlices
-  .filter(slice => slice.value.slice && isValid(slice.value.slice))
+  .filter(slice => slice.value.slice && isValidSlice(slice.value.slice))
   .map(slice => slice.value.slice);
 
 export const connectors = slices.reduce((acc, slice) => {

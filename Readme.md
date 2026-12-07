@@ -29,6 +29,7 @@ Current template baseline: React Native `0.88.1`
 ├── app.json
 ├── index.html
 ├── package.json
+├── scripts/
 ├── src/
 │   ├── index.js
 │   ├── __tests__/
