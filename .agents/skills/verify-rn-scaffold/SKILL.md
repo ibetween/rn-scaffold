@@ -90,7 +90,7 @@ Or drive individual mapped features against a launched `$RUN_DIR`:
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py metro \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 
-# 4. Native iOS: Podfile/plist/pbxproj checks, pod install, xcodebuild, live Simulator launch + screenshot
+# 4. Native iOS: Podfile/plist/pbxproj checks, pod install, xcodebuild, live Simulator launch + screenshot, lone letter I text probe
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py ios \
   --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 
@@ -110,12 +110,12 @@ Proof artifacts are written outside `$RUN_DIR` under `$EVIDENCE_DIR` (default `/
 - `toolchain-checks/` — `jest.log`, `eslint.log`, `tsc.log`, `rn_config.log`, `result.json`.
 - `web-app/` — `web-build.log`, `web-prod.png`, `web-prod.snapshot.txt`, plus `web-start.log`, `web-dev.png`, and `web-dev.snapshot.txt` when `--include-dev-server` is set, and `result.json`.
 - `metro-bundling/` — `bundle-android.log`, `bundle-ios.log`, `metro-server.log`, `result.json`.
-- `ios-app/` — `ios-podfile-syntax.log`, `ios-info-plist.log`, `ios-pbxproj.log`, `ios-pod-install.log`, `ios-xcodebuild.log`, `ios-sim-boot.log`, `ios-metro.log`, `ios-sim-launch.log`, `ios-sim-app.log`, `ios-simulator.png`, `result.json`.
+- `ios-app/` — `ios-podfile-syntax.log`, `ios-info-plist.log`, `ios-pbxproj.log`, `ios-pod-install.log`, `ios-xcodebuild.log`, `ios-sim-boot.log`, `ios-metro.log`, `ios-sim-launch.log`, `ios-sim-app.log`, `ios-simulator.png`, `ios-text-probe-metro.log`, `ios-text-probe-launch.log`, `ios-text-probe.png`, `result.json`.
 - `android-app/` — `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, `android-emulator.png`, `result.json`.
 
 Proof standards:
 - Drive real user entry points across all three target platforms (`cookiecutter`, `yarn`, Chrome, iOS Simulator, Android Emulator) — never stub Webpack, Metro, Xcode, or Gradle.
-- Confirm observable end states: visible header (`Your App`), welcome text (`Welcome to your brand new app!`), FontAwesome (`\uf1a8`) and Icomoon (`\ue905`) icons, live process health, zero RedBox/fatal errors, and screenshots.
+- Confirm observable end states: visible header (`Your App`), welcome text (`Welcome to your brand new app!`), FontAwesome (`\uf1a8`) and Icomoon (`\ue905`) icons, live process health, zero RedBox/fatal errors, screenshots, and on iOS a visible lone letter "I" after an empty `Text` in the same style (see [`features/ios-app.md`](./features/ios-app.md)).
 - When host SDKs or virtual devices are absent, report `verified-unreachable` with the attempted command and missing prerequisite; never claim full native build or runtime coverage from syntax checks alone.
 
 ## Cleanup
@@ -132,6 +132,7 @@ Each platform command terminates only the servers, apps, simulators, and emulato
 
 ## Helpers
 
+- [`scripts/ios-text-probe/`](./scripts/ios-text-probe/) — the probe screen and Metro config that the `ios` feature copies into the generated app to check the lone letter "I".
 - [`scripts/verify_rn_scaffold.py`](./scripts/verify_rn_scaffold.py) — executable Python 3 harness (`chmod +x`) implementing `launch`, `doctor`, `toolchain`, `web`, `metro`, `ios`, `android`, `native`, `cleanup`, and `all`.
   - Uses standard library Python 3 for all CLI, Metro, iOS Simulator, and Android Emulator checks, and automatically locates a Python interpreter with `playwright` installed (override with `PLAYWRIGHT_PYTHON=/path/to/python3`) for live Chrome checks.
   - Run `.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py --help` or `<subcommand> --help` for full flags.

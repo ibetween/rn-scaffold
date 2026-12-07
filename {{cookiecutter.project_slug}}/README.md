@@ -5,7 +5,8 @@
 1. [Project Description](#project-description)
 2. [Project Structure](#project-structure)
 3. [Install Dependencies](#install-dependencies)
-4. [Getting Started](#getting-started)
+4. [React Native text patch](#react-native-text-patch)
+5. [Getting Started](#getting-started)
    - [Android](#android)
    - [iOS](#ios)
    - [Web](#web)
@@ -16,22 +17,41 @@
 
 ## Runtime Requirements
 
-- React Native `0.88.1`
+- React Native `0.88.1`, with a patch to its iOS text measurement (see [React Native text patch](#react-native-text-patch))
 - Node.js `^22.13.0 || ^24.3.0 || >=26.0.0`
+- Yarn 2 or later
 - JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
 - Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
 
 ## Install Dependencies
 
-Install dependencies with Yarn or npm before starting Metro:
+Install dependencies with Yarn 2 or later before starting Metro:
 
 ```sh
 yarn install
-# OR
-npm install
 ```
 
 The included `.yarnrc.yml` configures Yarn to use `node_modules`, which the native tooling requires.
+
+`yarn install` also applies the React Native patch in `.yarn/patches/`. npm and Yarn 1 don't apply Yarn patches, so don't install dependencies with them. If `yarn --version` prints `1.x`, run `yarn set version stable` in the project first. After installing, the `npm run` commands below work as well as the `yarn` ones.
+
+## React Native text patch
+
+React Native 0.88.1 can draw a lone letter "I" as blank text on iOS. Its text measurer measures an empty string as the placeholder "I", sets that measurement's width to 0, and caches it under the placeholder. A real "I" in the same style and size then reuses the cached width of 0 and isn't drawn. React Native 0.89 moves the width change outside the cache. Android measures text differently and isn't affected.
+
+Until the app moves to React Native 0.89 or later, it carries that change itself:
+
+- `.yarn/patches/react-native-npm-0.88.1-a4d70138b4.patch` changes `ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm`. The `react-native@0.88.1` entry in `resolutions` in `package.json` makes `yarn install` apply it.
+- CocoaPods normally downloads a prebuilt React Native core, which doesn't include the patch. `ios/Podfile` sets `RCT_USE_PREBUILT_RNCORE` to `0`, so `pod install` compiles React Native from `node_modules/react-native` instead. A first iOS build takes about 5 minutes on an Apple M2 Mac, compared with about 2.5 minutes with the prebuilt core. Later builds are incremental.
+- `ios/Podfile` checks the installed `TextLayoutManager.mm` and stops `pod install` with `is missing the text measurement fix` if dependencies were installed without the patch.
+
+To change the patch, run `yarn patch react-native@npm:0.88.1`, edit the folder it prints, and run `yarn patch-commit -s <folder>`. Then run `pod install` in `ios/` and build again.
+
+After upgrading to React Native 0.89 or later, remove the patch:
+
+1. Delete `.yarn/patches/react-native-npm-0.88.1-a4d70138b4.patch` and the `react-native@0.88.1` entry in `resolutions`, then run `yarn install`.
+2. In `ios/Podfile`, delete the `RCT_USE_PREBUILT_RNCORE` line and the comment above it, and the `require_text_measurement_fix` method and its call. Then run `pod install`. Builds go back to the prebuilt core.
+3. Build the iOS app and check that a `<Text>I</Text>` placed after an empty `<Text>` with the same style still shows its letter.
 
 ## Project Structure
 
@@ -92,11 +112,13 @@ The first time you create a new project, run the Ruby bundler to install CocoaPo
 bundle install
 ```
 
-Then, and every time you update your native dependencies, run:
+Then, and every time you update your native dependencies or the React Native patch, run:
 
 ```sh
 bundle exec pod install
 ```
+
+The first iOS build compiles React Native from source and takes about 5 minutes on an Apple M2 Mac (see [React Native text patch](#react-native-text-patch)).
 
 For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
 
@@ -135,6 +157,9 @@ When you want to forcefully reload, for example to reset the state of your app, 
 # Troubleshooting
 
 If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
+
+- **`pod install` stops with `TextLayoutManager.mm is missing the text measurement fix`:** dependencies were installed with npm or Yarn 1, which skip the React Native patch. Delete `node_modules`, run `yarn install` with Yarn 2 or later, then run `pod install` again.
+- **A lone "I" is still blank on iOS after changing the patch:** run `pod install` in `ios/`, then build again so Xcode recompiles React Native from the patched source.
 
 # Learn More
 

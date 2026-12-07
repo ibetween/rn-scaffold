@@ -8,6 +8,10 @@ require Pod::Executable.execute_command('node', ['-p',
 platform :ios, min_ios_version_supported
 prepare_react_native_project!
 
+# .yarn/patches/react-native-npm-0.88.1-*.patch carries the React Native 0.89 text
+# measurement fix, which only reaches iOS when React Native is compiled from source.
+ENV['RCT_USE_PREBUILT_RNCORE'] = '0'
+
 linkage = ENV['USE_FRAMEWORKS']
 if linkage != nil
   Pod::UI.puts "Configuring Pod with #{linkage}ally linked Frameworks".green
@@ -26,8 +30,22 @@ def raise_resource_bundle_deployment_targets(installer)
   end
 end
 
+def require_text_measurement_fix(react_native_path)
+  text_layout_manager = File.join(
+    File.expand_path(react_native_path, Pod::Config.instance.installation_root),
+    'ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm'
+  )
+  cached_empty_text_width = /isEmpty\(\)\)\s*\{\s*measurement\.size\.width = 0;\s*\}\s*if \(telemetry\)/
+  return unless File.read(text_layout_manager).match?(cached_empty_text_width)
+
+  raise "#{text_layout_manager} is missing the text measurement fix from the React Native patch in .yarn/patches, " \
+        'so a lone letter I renders blank on iOS. Install dependencies with `yarn install` using Yarn 2 or later; ' \
+        'npm and Yarn 1 do not apply Yarn patches'
+end
+
 target '{{cookiecutter.project_slug}}' do
   config = use_native_modules!
+  require_text_measurement_fix(config[:reactNativePath])
 
   use_react_native!(
     :path => config[:reactNativePath],
