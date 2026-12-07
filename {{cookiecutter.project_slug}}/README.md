@@ -40,6 +40,7 @@ The included `.yarnrc.yml` configures Yarn to use `node_modules`, which the nati
     ├── android                 
     ├── ios                     
     ├── public
+    ├── scripts
     ├── src
         ├── modules
         ├── options
@@ -98,6 +99,8 @@ bundle exec pod install
 ```
 
 For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
+
+`pod install` also raises every pod resource-bundle target (such as a library's privacy-manifest bundle) to the React Native minimum iOS version. Without this, a library whose podspec declares an older target fails on current Xcode with `IPHONEOS_DEPLOYMENT_TARGET is set to 13.0, but the range of supported deployment target versions is 15.0 to …`. Keep the `raise_resource_bundle_deployment_targets(installer)` call in the `post_install` block of `ios/Podfile` when you edit it.
 
 ```sh
 # Using npm
@@ -164,3 +167,5 @@ or
 ```sh
 npm run test
 ```
+
+Screens, modules, and store slices are discovered through glob imports such as `import mods from './*/index.js'`. Jest transforms files through `scripts/jestGlobTransformer.js`, which adds the matched folders to Jest's cache key, so adding or renaming a folder under `src/screens/`, `src/modules/`, or `src/store/` is picked up on the next run without clearing Jest's cache.

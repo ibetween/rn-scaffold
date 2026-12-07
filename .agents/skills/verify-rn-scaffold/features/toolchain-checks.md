@@ -4,7 +4,7 @@ Toolchain checks confirm that a newly generated project passes its bundled unit 
 
 ## Sub-features
 
-- `toolchain-jest` runs the starter Jest test suite (`src/__tests__/App-test.tsx`) and confirms `Welcome to your brand new app!` renders cleanly with timers torn down.
+- `toolchain-jest` runs the starter Jest suites: `src/__tests__/App-test.tsx` confirms `Welcome to your brand new app!` renders cleanly with timers torn down, `src/__tests__/store-test.js` confirms a Redux Toolkit 2 `createSlice` result passes the store's slice check, and `scripts/jestGlobTransformer.test.js` confirms Jest's cache key changes when a folder matched by a glob import is added or renamed.
 - `toolchain-eslint` lints the generated workspace with `@react-native/eslint-config`.
 - `toolchain-tsc` type-checks `App.tsx`, tests, and path aliases (`@modules`, `@screens`, `@options`, `@store`) under TypeScript 6.
 - `toolchain-autolink` resolves Android and iOS project metadata and autolinks all seven bundled native libraries via `yarn react-native config`.
@@ -30,5 +30,5 @@ Preconditions:
 ## Gotchas
 
 - Always pass `--watchAll=false` to Jest in non-interactive runs (handled by the harness) so Jest does not wait on watch input.
-- Jest emits non-fatal deprecation warnings from `react-native-gesture-handler` (`DrawerLayoutAndroid`) and `react-native-vector-icons` (legacy JSX transform); verify exit code `0` and `1 passed` rather than asserting empty stderr.
+- Jest emits non-fatal deprecation warnings from `react-native-gesture-handler` (`DrawerLayoutAndroid`) and `react-native-vector-icons` (legacy JSX transform); verify exit code `0` and `Test Suites: 3 passed` rather than asserting empty stderr.
 - Run `toolchain` before or isolated from generated `build/` artifacts if modifying `.eslintrc.js`; `.eslintrc.js` ignores `build/` and `coverage/`.
