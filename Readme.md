@@ -1,6 +1,6 @@
 # React Native Scaffold
 
-Current template baseline: React Native `0.88.1`, patched so a lone letter "I" isn't drawn blank on iOS. The patch compiles React Native from source on iOS, so a generated app's first iOS build takes about 9 minutes on an Apple M2 Mac. The generated app's README explains the patch, how to change it and how to remove it after upgrading to React Native 0.89 or later.
+Current template baseline: React Native `0.88.1`, patched so a lone letter "I" isn't drawn blank on iOS. The patch compiles React Native from source on iOS, so a generated app's first iOS build takes 9 to 10 minutes on an Apple M2 Mac. The generated app's README explains the patch, how to change it and how to remove it after upgrading to React Native 0.89 or later.
 
 ## Included Features
 

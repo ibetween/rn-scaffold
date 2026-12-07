@@ -476,10 +476,22 @@ def read_png_as_rgb_rows(png_path: Path, bmp_path: Path) -> tuple[int, int, list
     data = bmp_path.read_bytes()
     pixel_offset = struct.unpack_from("<I", data, 10)[0]
     width, signed_height, _, bits_per_pixel, compression = struct.unpack_from("<iiHHI", data, 18)
-    if compression != 0 or bits_per_pixel not in (24, 32):
+    bi_rgb, bi_bitfields, bi_alphabitfields = 0, 3, 6
+    if bits_per_pixel not in (24, 32) or compression not in (bi_rgb, bi_bitfields, bi_alphabitfields):
         raise RuntimeError(
             f"Unsupported BMP from sips: {bits_per_pixel} bits per pixel, compression {compression}"
         )
+    channel_masks = (
+        (0xFF0000, 0xFF00, 0xFF)
+        if compression == bi_rgb
+        else struct.unpack_from("<III", data, 54)
+    )
+    byte_masks = {0xFF << (8 * byte_index): byte_index for byte_index in range(bits_per_pixel // 8)}
+    if any(mask not in byte_masks for mask in channel_masks):
+        raise RuntimeError(
+            f"Unsupported BMP colour masks from sips: {', '.join(hex(mask) for mask in channel_masks)}"
+        )
+    red_byte, green_byte, blue_byte = (byte_masks[mask] for mask in channel_masks)
     height = abs(signed_height)
     bytes_per_pixel = bits_per_pixel // 8
     stride = (width * bytes_per_pixel + 3) & ~3
@@ -487,11 +499,11 @@ def read_png_as_rgb_rows(png_path: Path, bmp_path: Path) -> tuple[int, int, list
     for y in range(height):
         stored_row = y if signed_height < 0 else height - 1 - y
         start = pixel_offset + stored_row * stride
-        bgr = data[start : start + width * bytes_per_pixel]
+        stored_pixels = data[start : start + width * bytes_per_pixel]
         rgb = bytearray(width * 3)
-        rgb[0::3] = bgr[2::bytes_per_pixel]
-        rgb[1::3] = bgr[1::bytes_per_pixel]
-        rgb[2::3] = bgr[0::bytes_per_pixel]
+        rgb[0::3] = stored_pixels[red_byte::bytes_per_pixel]
+        rgb[1::3] = stored_pixels[green_byte::bytes_per_pixel]
+        rgb[2::3] = stored_pixels[blue_byte::bytes_per_pixel]
         rows.append(bytes(rgb))
     return width, height, rows
 
@@ -1431,7 +1443,15 @@ def run_ios_text_probe(
                 ["xcrun", "simctl", "io", udid, "screenshot", str(screenshot_path)], timeout=30
             )
             if shot_res["exit_code"] == 0:
-                measurement = measure_ios_text_probe(screenshot_path, run_dir / "ios-text-probe.bmp")
+                try:
+                    measurement = measure_ios_text_probe(screenshot_path, run_dir / "ios-text-probe.bmp")
+                except RuntimeError as error:
+                    probe.update(
+                        status="failed",
+                        error=f"The text probe screenshot could not be measured: {error}",
+                        screenshot=str(screenshot_path),
+                    )
+                    return probe
                 if measurement["tiles_rendered"]:
                     break
             time.sleep(0.5)

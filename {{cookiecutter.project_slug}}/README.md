@@ -42,7 +42,7 @@ React Native 0.88.1 can draw a lone letter "I" as blank text on iOS. Its text me
 Until the app moves to React Native 0.89 or later, it carries that change itself:
 
 - `.yarn/patches/react-native-npm-0.88.1-a4d70138b4.patch` changes `ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm`. The `react-native@0.88.1` entry in `resolutions` in `package.json` makes `yarn install` apply it.
-- CocoaPods normally downloads a prebuilt React Native core, which doesn't include the patch. `ios/Podfile` sets `RCT_USE_PREBUILT_RNCORE` to `0`, so `pod install` compiles React Native from `node_modules/react-native` instead. A first iOS build takes about 9 minutes on an Apple M2 Mac instead of a few. Later builds are incremental.
+- CocoaPods normally downloads a prebuilt React Native core, which doesn't include the patch. `ios/Podfile` sets `RCT_USE_PREBUILT_RNCORE` to `0`, so `pod install` compiles React Native from `node_modules/react-native` instead. A first iOS build takes 9 to 10 minutes on an Apple M2 Mac, compared with about 2.5 minutes with the prebuilt core. Later builds are incremental.
 - `ios/Podfile` checks the installed `TextLayoutManager.mm` and stops `pod install` with `is missing the text measurement fix` if dependencies were installed without the patch.
 
 To change the patch, run `yarn patch react-native@npm:0.88.1`, edit the folder it prints, and run `yarn patch-commit -s <folder>`. Then run `pod install` in `ios/` and build again.
@@ -118,7 +118,7 @@ Then, and every time you update your native dependencies or the React Native pat
 bundle exec pod install
 ```
 
-The first iOS build compiles React Native from source and takes about 9 minutes on an Apple M2 Mac (see [React Native text patch](#react-native-text-patch)).
+The first iOS build compiles React Native from source and takes 9 to 10 minutes on an Apple M2 Mac (see [React Native text patch](#react-native-text-patch)).
 
 For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
 
