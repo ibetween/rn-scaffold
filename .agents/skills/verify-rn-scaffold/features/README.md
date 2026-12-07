@@ -22,7 +22,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Capture both the command/action and the resulting observable state.
 - CLI proof includes the executed command, stdout/stderr logs, exit code, and generated file checks.
 - Web UI proof includes full-page PNG screenshots, ARIA/text snapshots, loaded `@font-face` checks (`FontAwesome`, `Icomoon`), and zero uncaught page or non-favicon HTTP errors.
-- Native iOS proof includes `pod install` and `xcodebuild` logs, Metro bundle fetch confirmation, live app PID check, simulator log check for absence of `RCTFatal`/`No script URL`, and `ios-simulator.png`.
+- Native iOS proof includes `pod install` and `xcodebuild` logs, Metro bundle fetch confirmation, live app PID check, simulator log check for absence of `RCTFatal`/`No script URL`, `ios-simulator.png`, and the text probe's `ios-text-probe.png` with its measured `letter_ink_share`.
 - Native Android proof includes Gradle `:app:assembleDebug` logs, APK output check, live `uiautomator` XML hierarchy asserting `Your App`, `Welcome to your brand new app!`, `\uf1a8`, and `\ue905`, live `pidof`, and `android-emulator.png`.
 - Record the source git revision from `$RUN_DIR/run-meta.json` (and `doctor.json`) alongside the evidence directory.
 - Report an unreachable native build or simulator/emulator run (`verified-unreachable`) with the attempted command and exact unmet host prerequisite. Never report a skipped native run as verified via JS bundling or syntax checks.
@@ -42,5 +42,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Toolchain checks](./toolchain-checks.md) covers Jest tests, ESLint, TypeScript 6 type-checking, and React Native native autolinking discovery.
 - [Web app](./web-app.md) covers React Native Web production builds, the dev server, live browser rendering, navigation header, welcome screen, and icon fonts.
 - [Metro bundling](./metro-bundling.md) covers Android and iOS production JavaScript bundles and the live Metro dev server.
-- [iOS app](./ios-app.md) covers CocoaPods installation, Xcode Simulator builds, live iOS Simulator launch on an ephemeral Metro port, and visual/log verification.
+- [iOS app](./ios-app.md) covers CocoaPods installation, Xcode Simulator builds of patched React Native source, live iOS Simulator launch on an ephemeral Metro port, visual/log verification, and the lone letter "I" text probe.
 - [Android app](./android-app.md) covers Gradle 9.4.1 and Android SDK 37.0 APK builds, headless AVD emulator boot, live Metro wiring, UIAutomator hierarchy assertions, and screenshots.

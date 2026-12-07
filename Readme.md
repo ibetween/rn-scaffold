@@ -1,6 +1,6 @@
 # React Native Scaffold
 
-Current template baseline: React Native `0.88.1`
+Current template baseline: React Native `0.88.1`, patched so a lone letter "I" isn't drawn blank on iOS. The patch compiles React Native from source on iOS, so a generated app's first iOS build takes about 9 minutes on an Apple M2 Mac. The generated app's README explains the patch, how to change it and how to remove it after upgrading to React Native 0.89 or later.
 
 ## Included Features
 
@@ -74,12 +74,13 @@ This scaffold provides a foundational structure for your React Native projects, 
 ### Runtime Requirements
 
 - Node.js `^22.13.0 || ^24.3.0 || >=26.0.0`
+- Yarn 2 or later, which applies the React Native patch in `.yarn/patches/` (npm and Yarn 1 don't)
 - JDK 17, Android SDK Platform 37, and Android SDK Build-Tools 37.0.0
 - Xcode and CocoaPods for iOS builds (minimum deployment target: iOS 15.1)
 
 ### Verifying Template Changes
 
-Run the repository verification harness from the repo root to generate a disposable app in `/tmp`, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render React Native Web in headless Chrome, verify live Metro bundling, build and launch on an iOS Simulator, and build and launch on a headless Android AVD:
+Run the repository verification harness from the repo root to generate a disposable app in `/tmp`, install dependencies with Yarn, run Jest/ESLint/TypeScript/autolinking checks, render React Native Web in headless Chrome, verify live Metro bundling, build and launch on an iOS Simulator and check that it draws a lone letter "I", and build and launch on a headless Android AVD:
 
 ```sh
 .agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py all --source . --include-dev-server

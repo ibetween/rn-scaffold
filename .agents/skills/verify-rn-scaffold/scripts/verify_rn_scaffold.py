@@ -14,6 +14,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -37,6 +38,13 @@ EXPECTED_AUTOLINKED_DEPS = [
     "react-native-screens",
     "react-native-worklets",
 ]
+
+IOS_POD_INSTALL_TIMEOUT_SECONDS = 900
+IOS_XCODEBUILD_TIMEOUT_SECONDS = 2400
+IOS_TEXT_PROBE_DIR = Path(__file__).resolve().parent / "ios-text-probe"
+IOS_TEXT_PROBE_ENTRY = "ios-text-probe.js"
+IOS_TEXT_PROBE_METRO_CONFIG = "metro.text-probe.config.js"
+IOS_TEXT_PROBE_MINIMUM_INK_SHARE = 0.02
 
 _PIDS_LOCK = threading.Lock()
 
@@ -397,12 +405,14 @@ def start_metro_and_prewarm(
     platform_name: str,
     log_path: Path,
     label: str,
+    config_path: Path | None = None,
 ) -> tuple[subprocess.Popen[Any], int, Any, dict[str, Any]]:
     port = find_free_port()
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = log_path.open("w", encoding="utf-8")
+    config_args = ["--config", str(config_path)] if config_path else []
     proc = subprocess.Popen(
-        ["yarn", "start", "--port", str(port)],
+        ["yarn", "start", "--port", str(port), *config_args],
         cwd=str(app_dir),
         stdout=log_fh,
         stderr=subprocess.STDOUT,
@@ -440,6 +450,106 @@ def start_metro_and_prewarm(
             info["prewarm_error"] = str(exc)
 
     return proc, port, log_fh, info
+
+
+def count_metro_bundles(log_fh: Any, log_path: Path, marker: str) -> int:
+    log_fh.flush()
+    return log_path.read_text(encoding="utf-8", errors="replace").count(marker)
+
+
+def wait_for_metro_bundle(
+    log_fh: Any, log_path: Path, marker: str, count_before: int, attempts: int = 40
+) -> bool:
+    for _ in range(attempts):
+        if count_metro_bundles(log_fh, log_path, marker) > count_before:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def read_png_as_rgb_rows(png_path: Path, bmp_path: Path) -> tuple[int, int, list[bytes]]:
+    convert_res = run_cmd(
+        ["sips", "-s", "format", "bmp", str(png_path), "--out", str(bmp_path)], timeout=30
+    )
+    if convert_res["exit_code"] != 0:
+        raise RuntimeError(f"sips could not convert {png_path} to BMP: {convert_res['stderr'].strip()}")
+    data = bmp_path.read_bytes()
+    pixel_offset = struct.unpack_from("<I", data, 10)[0]
+    width, signed_height, _, bits_per_pixel, compression = struct.unpack_from("<iiHHI", data, 18)
+    if compression != 0 or bits_per_pixel not in (24, 32):
+        raise RuntimeError(
+            f"Unsupported BMP from sips: {bits_per_pixel} bits per pixel, compression {compression}"
+        )
+    height = abs(signed_height)
+    bytes_per_pixel = bits_per_pixel // 8
+    stride = (width * bytes_per_pixel + 3) & ~3
+    rows: list[bytes] = []
+    for y in range(height):
+        stored_row = y if signed_height < 0 else height - 1 - y
+        start = pixel_offset + stored_row * stride
+        bgr = data[start : start + width * bytes_per_pixel]
+        rgb = bytearray(width * 3)
+        rgb[0::3] = bgr[2::bytes_per_pixel]
+        rgb[1::3] = bgr[1::bytes_per_pixel]
+        rgb[2::3] = bgr[0::bytes_per_pixel]
+        rows.append(bytes(rgb))
+    return width, height, rows
+
+
+def find_color_box(
+    width: int, height: int, rows: list[bytes], matches: Any, step: int = 2
+) -> dict[str, int] | None:
+    left, top, right, bottom = width, height, -1, -1
+    for y in range(0, height, step):
+        row = rows[y]
+        for x in range(0, width, step):
+            index = x * 3
+            if matches(row[index], row[index + 1], row[index + 2]):
+                left, right = min(left, x), max(right, x)
+                top, bottom = min(top, y), max(bottom, y)
+    if right < 0:
+        return None
+    return {"left": left, "top": top, "right": right, "bottom": bottom}
+
+
+def central_ink_share(rows: list[bytes], box: dict[str, int], is_ink: Any) -> float:
+    box_width = box["right"] - box["left"]
+    box_height = box["bottom"] - box["top"]
+    x_start, x_end = box["left"] + int(box_width * 0.3), box["left"] + int(box_width * 0.7)
+    y_start, y_end = box["top"] + int(box_height * 0.3), box["top"] + int(box_height * 0.7)
+    sampled = inked = 0
+    for y in range(y_start, y_end):
+        row = rows[y]
+        for x in range(x_start, x_end):
+            index = x * 3
+            sampled += 1
+            if is_ink(row[index], row[index + 1], row[index + 2]):
+                inked += 1
+    return round(inked / sampled, 4) if sampled else 0.0
+
+
+def measure_ios_text_probe(screenshot_path: Path, bmp_path: Path) -> dict[str, Any]:
+    width, height, rows = read_png_as_rgb_rows(screenshot_path, bmp_path)
+    bmp_path.unlink(missing_ok=True)
+    letter_box = find_color_box(width, height, rows, lambda r, g, b: r > 180 and b > 180 and g < 110)
+    empty_box = find_color_box(width, height, rows, lambda r, g, b: g > 180 and b > 180 and r < 110)
+    minimum_tile_pixels = width // 8
+    tiles_rendered = all(
+        box is not None
+        and box["right"] - box["left"] >= minimum_tile_pixels
+        and box["bottom"] - box["top"] >= minimum_tile_pixels
+        for box in (letter_box, empty_box)
+    )
+    measurement: dict[str, Any] = {
+        "screenshot_size": {"width": width, "height": height},
+        "letter_tile_box": letter_box,
+        "empty_tile_box": empty_box,
+        "tiles_rendered": tiles_rendered,
+    }
+    if tiles_rendered:
+        measurement["letter_ink_share"] = central_ink_share(rows, letter_box, lambda r, g, b: g > 150)
+        measurement["empty_tile_ink_share"] = central_ink_share(rows, empty_box, lambda r, g, b: r > 150)
+    return measurement
 
 
 def stage_clean_template(source_dir: Path, stage_dir: Path) -> dict[str, Any]:
@@ -1273,6 +1383,84 @@ def verify_ios_config_files(app_dir: Path, slug: str, evidence_dir: Path) -> dic
     }
 
 
+def run_ios_text_probe(
+    app_dir: Path, run_dir: Path, evidence_dir: Path, udid: str, bundle_id: str
+) -> dict[str, Any]:
+    probe_files = [app_dir / IOS_TEXT_PROBE_ENTRY, app_dir / IOS_TEXT_PROBE_METRO_CONFIG]
+    for probe_file in probe_files:
+        shutil.copy2(IOS_TEXT_PROBE_DIR / probe_file.name, probe_file)
+
+    log_path = evidence_dir / "ios-text-probe-metro.log"
+    metro_proc, metro_port, log_fh, metro_info = start_metro_and_prewarm(
+        app_dir,
+        run_dir,
+        "ios",
+        log_path,
+        "ios-text-probe-metro-server",
+        config_path=app_dir / IOS_TEXT_PROBE_METRO_CONFIG,
+    )
+    probe: dict[str, Any] = {
+        "metro": metro_info,
+        "minimum_letter_ink_share": IOS_TEXT_PROBE_MINIMUM_INK_SHARE,
+    }
+    try:
+        if not metro_info.get("ready") or not metro_info.get("prewarm_ok"):
+            probe.update(status="failed", error="Metro failed to start or prewarm the text probe bundle")
+            return probe
+
+        bundle_marker = f"BUNDLE  ./{IOS_TEXT_PROBE_ENTRY}"
+        bundles_before = count_metro_bundles(log_fh, log_path, bundle_marker)
+        run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=20)
+        launch_res = run_cmd(
+            ["xcrun", "simctl", "launch", udid, bundle_id, "-RCT_jsLocation", f"127.0.0.1:{metro_port}"],
+            timeout=60,
+        )
+        write_command_log(evidence_dir / "ios-text-probe-launch.log", launch_res)
+        fetched = launch_res["exit_code"] == 0 and wait_for_metro_bundle(
+            log_fh, log_path, bundle_marker, bundles_before
+        )
+        probe["simulator_fetched_probe_bundle"] = fetched
+        if not fetched:
+            probe.update(status="failed", error="The app did not fetch the text probe bundle from Metro")
+            return probe
+
+        screenshot_path = evidence_dir / "ios-text-probe.png"
+        measurement: dict[str, Any] = {"tiles_rendered": False}
+        for _ in range(20):
+            shot_res = run_cmd(
+                ["xcrun", "simctl", "io", udid, "screenshot", str(screenshot_path)], timeout=30
+            )
+            if shot_res["exit_code"] == 0:
+                measurement = measure_ios_text_probe(screenshot_path, run_dir / "ios-text-probe.bmp")
+                if measurement["tiles_rendered"]:
+                    break
+            time.sleep(0.5)
+
+        letter_visible = measurement.get("letter_ink_share", 0.0) >= IOS_TEXT_PROBE_MINIMUM_INK_SHARE
+        empty_tile_blank = measurement.get("empty_tile_ink_share", 1.0) < IOS_TEXT_PROBE_MINIMUM_INK_SHARE
+        probe.update(measurement)
+        probe["screenshot"] = str(screenshot_path) if screenshot_path.is_file() else None
+        probe["status"] = (
+            "passed" if measurement["tiles_rendered"] and letter_visible and empty_tile_blank else "failed"
+        )
+        if not measurement["tiles_rendered"]:
+            probe["error"] = "The text probe tiles never appeared on screen"
+        elif not letter_visible:
+            probe["error"] = (
+                "The lone letter I rendered blank after an empty Text with the same style; "
+                "React Native's iOS text measurement cache fix is missing"
+            )
+        elif not empty_tile_blank:
+            probe["error"] = "The empty tile shows ink, so the probe cannot tell glyph pixels from the tile"
+        return probe
+    finally:
+        terminate_process_group(metro_proc.pid, metro_proc)
+        unregister_pid(run_dir, metro_proc.pid)
+        log_fh.close()
+        for probe_file in probe_files:
+            probe_file.unlink(missing_ok=True)
+
+
 def cmd_ios(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -1320,7 +1508,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
         return 0
 
     ios_dir = app_dir / "ios"
-    pod_res = run_cmd(["pod", "install"], cwd=ios_dir, timeout=300)
+    pod_res = run_cmd(["pod", "install"], cwd=ios_dir, timeout=IOS_POD_INSTALL_TIMEOUT_SECONDS)
     write_command_log(evidence_dir / "ios-pod-install.log", pod_res)
     if pod_res["exit_code"] != 0:
         result = {
@@ -1355,7 +1543,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
             "build",
         ],
         cwd=app_dir,
-        timeout=600,
+        timeout=IOS_XCODEBUILD_TIMEOUT_SECONDS,
     )
     write_command_log(evidence_dir / "ios-xcodebuild.log", xcode_res)
 
@@ -1409,8 +1597,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
             live_info["status"] = "failed"
             live_info["error"] = "Metro failed to start or prewarm iOS bundle"
         else:
-            metro_log_fh.flush()
-            bundles_before = metro_log_path.read_text(encoding="utf-8", errors="replace").count("BUNDLE  ./index.js")
+            bundles_before = count_metro_bundles(metro_log_fh, metro_log_path, "BUNDLE  ./index.js")
 
             install_res = run_cmd(["xcrun", "simctl", "install", udid, str(app_bundle)], timeout=90)
             launch_res = run_cmd(
@@ -1430,15 +1617,11 @@ def cmd_ios(args: argparse.Namespace) -> int:
             pid_match = re.search(r":\s*(\d+)", launch_res["stdout"])
             app_pid = int(pid_match.group(1)) if pid_match else None
 
-            sim_fetched_bundle = False
-            for _ in range(40):
-                metro_log_fh.flush()
-                count_now = metro_log_path.read_text(encoding="utf-8", errors="replace").count("BUNDLE  ./index.js")
-                if count_now > bundles_before:
-                    sim_fetched_bundle = True
-                    time.sleep(3)
-                    break
-                time.sleep(0.5)
+            sim_fetched_bundle = wait_for_metro_bundle(
+                metro_log_fh, metro_log_path, "BUNDLE  ./index.js", bundles_before
+            )
+            if sim_fetched_bundle:
+                time.sleep(3)
 
             app_alive = bool(app_pid and is_pid_alive(app_pid))
             screenshot_path = evidence_dir / "ios-simulator.png"
@@ -1491,6 +1674,11 @@ def cmd_ios(args: argparse.Namespace) -> int:
                     "screenshot": str(screenshot_path) if screenshot_path.is_file() else None,
                 }
             )
+            live_info["text_probe"] = (
+                run_ios_text_probe(app_dir, run_dir, evidence_dir, udid, bundle_id)
+                if live_ok
+                else {"status": "skipped", "reason": "The starter screen check failed"}
+            )
     finally:
         run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=20)
         if booted_by_us:
@@ -1499,7 +1687,10 @@ def cmd_ios(args: argparse.Namespace) -> int:
         unregister_pid(run_dir, metro_proc.pid)
         metro_log_fh.close()
 
-    overall_ok = live_info.get("status") == "passed"
+    overall_ok = (
+        live_info.get("status") == "passed"
+        and live_info.get("text_probe", {}).get("status") == "passed"
+    )
     result = {
         "feature": "ios-app",
         "status": "passed" if overall_ok else "failed",

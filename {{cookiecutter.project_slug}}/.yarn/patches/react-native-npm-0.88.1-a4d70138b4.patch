@@ -1,0 +1,36 @@
+diff --git a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
+index 82cad8fd2eed44f8567e5007a52a755996ac2c95..7dcad076261d2a84ceaac2a4a4e7a39252c0731c 100644
+--- a/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
++++ b/ReactCommon/react/renderer/textlayoutmanager/platform/ios/react/renderer/textlayoutmanager/TextLayoutManager.mm
+@@ -56,20 +56,23 @@ TextMeasurement TextLayoutManager::measure(
+                                                             layoutContext:layoutContext
+                                                         layoutConstraints:layoutConstraints];
+ 
+-            // TODO(D63303709): We compensate for the placeholder character
+-            // being used to represent empty string. iOS TextLayoutManager
+-            // should instead measure using `baseTextAttributes` of the
+-            // `AttributedString`.
+-            if (originalAtributedString.isEmpty()) {
+-              measurement.size.width = 0;
+-            }
+-
+             if (telemetry) {
+               telemetry->didMeasureText();
+             }
+ 
+             return measurement;
+           });
++
++      // TODO(D63303709): We compensate for the placeholder character
++      // being used to represent empty string. iOS TextLayoutManager
++      // should instead measure using `baseTextAttributes` of the
++      // `AttributedString`.
++      // This must happen outside of the cached value: the cache key is built
++      // from the placeholder, so an empty string shares its entry with a real
++      // "I" in the same style.
++      if (originalAtributedString.isEmpty()) {
++        measurement.size.width = 0;
++      }
+       break;
+     }
+ 
