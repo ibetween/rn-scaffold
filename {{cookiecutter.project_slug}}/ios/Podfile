@@ -14,6 +14,18 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
+def raise_resource_bundle_deployment_targets(installer)
+  minimum = min_ios_version_supported
+  installer.target_installation_results.pod_target_installation_results.each_value do |result|
+    result.resource_bundle_targets.each do |bundle_target|
+      bundle_target.build_configurations.each do |build_configuration|
+        current = build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] || minimum
+        build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = [minimum.to_f, current.to_f].max.to_s
+      end
+    end
+  end
+end
+
 target '{{cookiecutter.project_slug}}' do
   config = use_native_modules!
 
@@ -30,5 +42,6 @@ target '{{cookiecutter.project_slug}}' do
       :mac_catalyst_enabled => false,
       # :ccache_enabled => true
     )
+    raise_resource_bundle_deployment_targets(installer)
   end
 end
