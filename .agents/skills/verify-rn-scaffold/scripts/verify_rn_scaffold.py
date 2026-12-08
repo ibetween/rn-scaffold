@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
+import functools
 import glob
 import http.server
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -24,7 +27,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 EXPECTED_ANDROID_BUILD_TOOLS = "37.0.0"
@@ -47,6 +50,9 @@ IOS_TEXT_PROBE_METRO_CONFIG = "metro.text-probe.config.js"
 IOS_TEXT_PROBE_MINIMUM_INK_SHARE = 0.02
 
 _PIDS_LOCK = threading.Lock()
+_FEATURE_COMMAND_TIMEOUTS: contextvars.ContextVar[list[dict[str, Any]]] = contextvars.ContextVar(
+    "feature_command_timeouts"
+)
 
 
 def utc_now() -> str:
@@ -74,34 +80,106 @@ def default_android_abi() -> str:
     return "x86_64"
 
 
+def describe_command(cmd: list[str]) -> str:
+    return shlex.join("<inline script>" if "\n" in arg else arg for arg in cmd)
+
+
+def decode_partial_output(output: bytes | str | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output or ""
+
+
 def run_cmd(
     cmd: list[str],
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-    timeout: int | None = None,
+    timeout: float | None = None,
+    input_text: str | None = None,
+    timeout_fails_feature: bool = True,
 ) -> dict[str, Any]:
     started = time.monotonic()
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
-    proc = subprocess.run(
-        cmd,
-        cwd=str(cwd) if cwd else None,
-        env=merged_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
+    result: dict[str, Any] = {"command": cmd, "cwd": str(cwd) if cwd else os.getcwd()}
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            env=merged_env,
+            input=input_text,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as expired:
+        result.update(
+            {
+                "exit_code": None,
+                "duration_seconds": round(time.monotonic() - started, 2),
+                "stdout": decode_partial_output(expired.stdout),
+                "stderr": decode_partial_output(expired.stderr),
+                "timed_out": True,
+                "timeout_seconds": expired.timeout,
+                "error": f"`{describe_command(cmd)}` timed out after {expired.timeout:g} s",
+            }
+        )
+        record_command_timeout(result, timeout_fails_feature)
+        return result
+    result.update(
+        {
+            "exit_code": proc.returncode,
+            "duration_seconds": round(time.monotonic() - started, 2),
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+            "timed_out": False,
+        }
     )
-    elapsed = round(time.monotonic() - started, 2)
-    return {
-        "command": cmd,
-        "cwd": str(cwd) if cwd else os.getcwd(),
-        "exit_code": proc.returncode,
-        "duration_seconds": elapsed,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
-    }
+    return result
+
+
+def record_command_timeout(result: dict[str, Any], fails_feature: bool) -> None:
+    feature_timeouts = _FEATURE_COMMAND_TIMEOUTS.get(None)
+    if feature_timeouts is None:
+        return
+    feature_timeouts.append(
+        {
+            "command": describe_command(result["command"]),
+            "cwd": result["cwd"],
+            "timeout_seconds": result["timeout_seconds"],
+            "fails_feature": fails_feature,
+            "error": result["error"],
+        }
+    )
+
+
+def records_command_timeouts(feature: Callable[..., int]) -> Callable[..., int]:
+    @functools.wraps(feature)
+    def run_feature(*args: Any, **kwargs: Any) -> int:
+        token = _FEATURE_COMMAND_TIMEOUTS.set([])
+        try:
+            return feature(*args, **kwargs)
+        finally:
+            _FEATURE_COMMAND_TIMEOUTS.reset(token)
+
+    return run_feature
+
+
+def write_feature_result(feature_evidence_dir: Path, result: dict[str, Any]) -> int:
+    feature_timeouts = _FEATURE_COMMAND_TIMEOUTS.get()
+    if feature_timeouts:
+        result["command_timeouts"] = list(feature_timeouts)
+        failing_timeouts = [entry for entry in feature_timeouts if entry["fails_feature"]]
+        if failing_timeouts:
+            result["status"] = "failed"
+            result["error"] = failing_timeouts[0]["error"]
+            if len(failing_timeouts) > 1:
+                result["error"] += f" (and {len(failing_timeouts) - 1} more timed-out commands)"
+    write_json(feature_evidence_dir / "result.json", result)
+    print(json.dumps(result, indent=2))
+    return 0 if result["status"] == "passed" else 1
 
 
 def write_command_log(log_path: Path, result: dict[str, Any]) -> None:
@@ -111,6 +189,10 @@ def write_command_log(log_path: Path, result: dict[str, Any]) -> None:
         f"cwd: {result['cwd']}",
         f"exit_code: {result['exit_code']}",
         f"duration_seconds: {result['duration_seconds']}",
+    ]
+    if result["timed_out"]:
+        content.append(f"timed_out: {result['error']}; the output below is partial")
+    content += [
         "--- STDOUT ---",
         result["stdout"],
         "--- STDERR ---",
@@ -820,6 +902,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if report["ready"] else 1
 
 
+@records_command_timeouts
 def cmd_launch(args: argparse.Namespace) -> int:
     source_dir = Path(args.source).resolve()
     run_dir = Path(args.run_dir).resolve()
@@ -853,8 +936,17 @@ def cmd_launch(args: argparse.Namespace) -> int:
     cc_res = run_cmd(cc_cmd, cwd=run_dir, timeout=120)
     write_command_log(evidence_dir / "template-generation" / "cookiecutter.log", cc_res)
     if cc_res["exit_code"] != 0:
-        print(json.dumps({"status": "failed", "step": "cookiecutter", "exit_code": cc_res["exit_code"]}))
-        return 1
+        return write_feature_result(
+            evidence_dir / "template-generation",
+            {
+                "feature": "template-generation",
+                "status": "failed",
+                "step": "cookiecutter",
+                "cookiecutter_exit_code": cc_res["exit_code"],
+                "cookiecutter_seconds": cc_res["duration_seconds"],
+                "template_stage": stage_info,
+            },
+        )
 
     expected_slug = re.sub(r"[^a-z0-9_]", "", args.project_name.lower().replace(" ", "").replace("-", "_"))
     app_dir = run_dir / expected_slug
@@ -929,11 +1021,10 @@ def cmd_launch(args: argparse.Namespace) -> int:
         "npm_peer_check_exit_code": npm_res["exit_code"],
         "template_stage": stage_info,
     }
-    write_json(evidence_dir / "template-generation" / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if result["status"] == "passed" else 1
+    return write_feature_result(evidence_dir / "template-generation", result)
 
 
+@records_command_timeouts
 def cmd_toolchain(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -989,9 +1080,7 @@ def cmd_toolchain(args: argparse.Namespace) -> int:
         "checked_at": utc_now(),
         "checks": results,
     }
-    write_json(evidence_dir / "result.json", summary)
-    print(json.dumps(summary, indent=2))
-    return 0 if all_passed else 1
+    return write_feature_result(evidence_dir, summary)
 
 
 def inspect_web_url_with_playwright(
@@ -1081,6 +1170,7 @@ print(json.dumps(result))
     return json.loads(res["stdout"].strip().splitlines()[-1])
 
 
+@records_command_timeouts
 def cmd_web(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -1110,9 +1200,7 @@ def cmd_web(args: argparse.Namespace) -> int:
 
     if build_res["exit_code"] != 0 or not (build_dir / "index.html").is_file():
         result["status"] = "failed"
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     class StaticHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *h_args: Any, **h_kwargs: Any) -> None:
@@ -1196,11 +1284,10 @@ def cmd_web(args: argparse.Namespace) -> int:
         passed = passed and bool(dev_browser.get("passed"))
 
     result["status"] = "passed" if passed else "failed"
-    write_json(evidence_dir / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if passed else 1
+    return write_feature_result(evidence_dir, result)
 
 
+@records_command_timeouts
 def cmd_metro(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -1337,9 +1424,7 @@ def cmd_metro(args: argparse.Namespace) -> int:
         },
         "metro_live": metro_live,
     }
-    write_json(evidence_dir / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if result["status"] == "passed" else 1
+    return write_feature_result(evidence_dir, result)
 
 
 def find_missing_scheme_targets(xcodeproj_dir: Path) -> list[str]:
@@ -1481,6 +1566,7 @@ def run_ios_text_probe(
             probe_file.unlink(missing_ok=True)
 
 
+@records_command_timeouts
 def cmd_ios(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -1499,9 +1585,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
             "checked_at": utc_now(),
             "config_checks": config_checks,
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     sim = pick_ios_simulator(getattr(args, "ios_udid", None))
     if not host["xcode"]["ok"] or not host["cocoapods"]["ok"] or sim is None:
@@ -1523,9 +1607,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
                 "unmet_prerequisite": "; ".join(reasons),
             },
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 0
+        return write_feature_result(evidence_dir, result)
 
     ios_dir = app_dir / "ios"
     pod_res = run_cmd(["pod", "install"], cwd=ios_dir, timeout=IOS_POD_INSTALL_TIMEOUT_SECONDS)
@@ -1538,9 +1620,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
             "config_checks": config_checks,
             "pod_install": {"exit_code": pod_res["exit_code"], "duration_seconds": pod_res["duration_seconds"]},
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     derived_dir = run_dir / "ios-derived"
     udid = sim["udid"]
@@ -1581,9 +1661,7 @@ def cmd_ios(args: argparse.Namespace) -> int:
                 "app_bundle_exists": app_bundle.is_dir(),
             },
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     bid_res = run_cmd(
         ["/usr/libexec/PlistBuddy", "-c", "Print :CFBundleIdentifier", str(app_bundle / "Info.plist")],
@@ -1700,9 +1778,9 @@ def cmd_ios(args: argparse.Namespace) -> int:
                 else {"status": "skipped", "reason": "The starter screen check failed"}
             )
     finally:
-        run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=20)
+        run_cmd(["xcrun", "simctl", "terminate", udid, bundle_id], timeout=20, timeout_fails_feature=False)
         if booted_by_us:
-            run_cmd(["xcrun", "simctl", "shutdown", udid], timeout=30)
+            run_cmd(["xcrun", "simctl", "shutdown", udid], timeout=30, timeout_fails_feature=False)
         terminate_process_group(metro_proc.pid, metro_proc)
         unregister_pid(run_dir, metro_proc.pid)
         metro_log_fh.close()
@@ -1724,11 +1802,10 @@ def cmd_ios(args: argparse.Namespace) -> int:
         },
         "live_simulator": live_info,
     }
-    write_json(evidence_dir / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if overall_ok else 1
+    return write_feature_result(evidence_dir, result)
 
 
+@records_command_timeouts
 def cmd_android(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -1762,9 +1839,7 @@ def cmd_android(args: argparse.Namespace) -> int:
             "gradle_version_ok": gradle_ver_res["exit_code"] == 0,
             "gradle_tasks_ok": gradle_tasks_res["exit_code"] == 0,
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     if not host["android_sdk"]["ok"]:
         missing = []
@@ -1789,9 +1864,7 @@ def cmd_android(args: argparse.Namespace) -> int:
                 "unmet_prerequisite": "Depends on Android SDK 37.0 debug APK build",
             },
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 0
+        return write_feature_result(evidence_dir, result)
 
     abi = getattr(args, "android_abi", None) or default_android_abi()
     gradle_cmd = [
@@ -1822,9 +1895,7 @@ def cmd_android(args: argparse.Namespace) -> int:
                 "apk_exists": apk_path.is_file(),
             },
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 1
+        return write_feature_result(evidence_dir, result)
 
     adb_bin = host["android_sdk"]["adb"]
     emu_bin = find_android_emulator_bin(android_home)
@@ -1860,9 +1931,7 @@ def cmd_android(args: argparse.Namespace) -> int:
                 "unmet_prerequisite": "No online ADB device or configured AVD found (create one with avdmanager create avd)",
             },
         }
-        write_json(evidence_dir / "result.json", result)
-        print(json.dumps(result, indent=2))
-        return 0
+        return write_feature_result(evidence_dir, result)
 
     emu_proc: subprocess.Popen[Any] | None = None
     emu_log_fh: Any = None
@@ -1913,7 +1982,11 @@ def cmd_android(args: argparse.Namespace) -> int:
         run_cmd([adb_bin, "-s", serial, "wait-for-device"], timeout=120)
         booted = False
         for _ in range(120):
-            prop = run_cmd([adb_bin, "-s", serial, "shell", "getprop", "sys.boot_completed"], timeout=15)
+            prop = run_cmd(
+                [adb_bin, "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                timeout=15,
+                timeout_fails_feature=False,
+            )
             if prop["stdout"].strip() == "1":
                 booted = True
                 break
@@ -1929,7 +2002,7 @@ def cmd_android(args: argparse.Namespace) -> int:
                 '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n'
                 f'<map><string name="debug_http_host">localhost:{metro_port}</string></map>\n'
             )
-            prefs_proc = subprocess.run(
+            prefs_res = run_cmd(
                 [
                     adb_bin,
                     "-s",
@@ -1937,17 +2010,14 @@ def cmd_android(args: argparse.Namespace) -> int:
                     "shell",
                     f"run-as {package_name} sh -c 'mkdir -p shared_prefs && cat > shared_prefs/{package_name}_preferences.xml'",
                 ],
-                input=prefs_xml,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+                input_text=prefs_xml,
                 timeout=20,
             )
             prefs_check = run_cmd(
                 [adb_bin, "-s", serial, "shell", f"run-as {package_name} cat shared_prefs/{package_name}_preferences.xml"],
                 timeout=15,
             )
-            prefs_ok = prefs_proc.returncode == 0 and f"localhost:{metro_port}" in prefs_check["stdout"]
+            prefs_ok = prefs_res["exit_code"] == 0 and f"localhost:{metro_port}" in prefs_check["stdout"]
             live_info["debug_http_host_configured"] = prefs_ok
             run_cmd([adb_bin, "-s", serial, "shell", "am", "force-stop", package_name], timeout=20)
             start_res = run_cmd(
@@ -1959,21 +2029,19 @@ def cmd_android(args: argparse.Namespace) -> int:
             ui_xml_path = evidence_dir / "android-ui.xml"
             text_nodes: list[str] = []
             for _ in range(30):
-                try:
-                    dump_res = run_cmd(
-                        [adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
-                        timeout=30,
-                    )
-                    if dump_res["exit_code"] != 0:
-                        time.sleep(1)
-                        continue
-                    pull_res = run_cmd(
-                        [adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)],
-                        timeout=20,
-                    )
-                except subprocess.TimeoutExpired:
+                dump_res = run_cmd(
+                    [adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
+                    timeout=30,
+                    timeout_fails_feature=False,
+                )
+                if dump_res["exit_code"] != 0:
                     time.sleep(1)
                     continue
+                pull_res = run_cmd(
+                    [adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)],
+                    timeout=20,
+                    timeout_fails_feature=False,
+                )
                 if pull_res["exit_code"] == 0 and ui_xml_path.is_file():
                     try:
                         tree = ET.parse(ui_xml_path)
@@ -1992,14 +2060,12 @@ def cmd_android(args: argparse.Namespace) -> int:
             app_pid = pid_res["stdout"].strip()
 
             screenshot_path = evidence_dir / "android-emulator.png"
-            shot_proc = subprocess.run(
-                [adb_bin, "-s", serial, "exec-out", "screencap", "-p"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=30,
+            device_screenshot_path = "/sdcard/rn-scaffold-screen.png"
+            shot_res = run_cmd(
+                [adb_bin, "-s", serial, "shell", "screencap", "-p", device_screenshot_path], timeout=30
             )
-            if shot_proc.returncode == 0 and shot_proc.stdout:
-                screenshot_path.write_bytes(shot_proc.stdout)
+            if shot_res["exit_code"] == 0:
+                run_cmd([adb_bin, "-s", serial, "pull", device_screenshot_path, str(screenshot_path)], timeout=30)
 
             has_header = any(t == "Your App" for t in text_nodes)
             has_welcome = any("Welcome to your brand new app!" in t for t in text_nodes)
@@ -2036,9 +2102,13 @@ def cmd_android(args: argparse.Namespace) -> int:
             )
     finally:
         if serial and adb_bin:
-            run_cmd([adb_bin, "-s", serial, "shell", "am", "force-stop", package_name], timeout=15)
+            run_cmd(
+                [adb_bin, "-s", serial, "shell", "am", "force-stop", package_name],
+                timeout=15,
+                timeout_fails_feature=False,
+            )
             if booted_by_us:
-                run_cmd([adb_bin, "-s", serial, "emu", "kill"], timeout=20)
+                run_cmd([adb_bin, "-s", serial, "emu", "kill"], timeout=20, timeout_fails_feature=False)
         if emu_proc is not None:
             terminate_process_group(emu_proc.pid, emu_proc)
             unregister_pid(run_dir, emu_proc.pid)
@@ -2065,11 +2135,10 @@ def cmd_android(args: argparse.Namespace) -> int:
         },
         "live_emulator": live_info,
     }
-    write_json(evidence_dir / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if overall_ok else 1
+    return write_feature_result(evidence_dir, result)
 
 
+@records_command_timeouts
 def cmd_native(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
     meta = load_run_meta(run_dir)
@@ -2110,9 +2179,7 @@ def cmd_native(args: argparse.Namespace) -> int:
         },
         "ios": ios_cfg,
     }
-    write_json(evidence_dir / "result.json", result)
-    print(json.dumps(result, indent=2))
-    return 0 if checks_ok else 1
+    return write_feature_result(evidence_dir, result)
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
@@ -2367,9 +2434,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return int(args.func(args))
 
 

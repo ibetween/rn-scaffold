@@ -106,6 +106,7 @@ Pass `--ios-udid <udid>`, `--android-avd <name>`, `--android-serial <serial>`, `
 Proof artifacts are written outside `$RUN_DIR` under `$EVIDENCE_DIR` (default `/tmp/rn-scaffold-evidence/<run-id>/`):
 
 - `doctor.json`, `summary.json` — host readiness, git revision, and per-feature exit codes.
+- Each feature's `result.json` lists commands that ran past their timeout under `command_timeouts`. A timeout outside teardown and retried polls sets `"status": "failed"` and an `error` such as ``"`xcrun simctl launch ...` timed out after 60 s"``; the matching command log keeps the partial output.
 - `template-generation/` — `cookiecutter.log`, `yarn-install.log`, `result.json`.
 - `toolchain-checks/` — `jest.log`, `eslint.log`, `tsc.log`, `rn_config.log`, `result.json`.
 - `web-app/` — `web-build.log`, `web-prod.png`, `web-prod.snapshot.txt`, plus `web-start.log`, `web-dev.png`, and `web-dev.snapshot.txt` when `--include-dev-server` is set, and `result.json`.
@@ -136,4 +137,14 @@ Each platform command terminates only the servers, apps, simulators, and emulato
 - [`scripts/verify_rn_scaffold.py`](./scripts/verify_rn_scaffold.py) — executable Python 3 harness (`chmod +x`) implementing `launch`, `doctor`, `toolchain`, `web`, `metro`, `ios`, `android`, `native`, `cleanup`, and `all`.
   - Uses standard library Python 3 for all CLI, Metro, iOS Simulator, and Android Emulator checks, and automatically locates a Python interpreter with `playwright` installed (override with `PLAYWRIGHT_PYTHON=/path/to/python3`) for live Chrome checks.
   - Run `.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py --help` or `<subcommand> --help` for full flags.
+- [`scripts/test_verify_rn_scaffold.py`](./scripts/test_verify_rn_scaffold.py) — unit tests that force one-second command timeouts and check the partial command log, the failed feature `result.json`, and that `all` still writes `summary.json` and cleans up. Run them in about 10 seconds with `python3 -m unittest discover -s .agents/skills/verify-rn-scaffold/scripts` after changing `run_cmd`, result writing, or teardown.
+- [`scripts/rehearse_command_timeout.py`](./scripts/rehearse_command_timeout.py) — runs any harness subcommand with a short timeout forced on chosen command prefixes, to rehearse a slow Simulator or Gradle step in a real run:
+
+  ```bash
+  .agents/skills/verify-rn-scaffold/scripts/rehearse_command_timeout.py \
+    --command "xcrun simctl launch" --command "xcrun simctl terminate" --timeout-seconds 0.01 -- \
+    all --source . --features ios
+  ```
+
+  Expect exit code `1`, `ios-app/result.json` with `"status": "failed"` and an `error` naming `xcrun simctl launch`, the teardown `simctl terminate` listed with `"fails_feature": false`, and `summary.json` with `"ios": 1`.
 - [`features/README.md`](./features/README.md) — maintained user-facing feature map covering all six verification journeys.
