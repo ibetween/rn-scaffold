@@ -49,6 +49,12 @@ IOS_TEXT_PROBE_ENTRY = "ios-text-probe.js"
 IOS_TEXT_PROBE_METRO_CONFIG = "metro.text-probe.config.js"
 IOS_TEXT_PROBE_MINIMUM_INK_SHARE = 0.02
 
+VITE_CACHE_DIRECTORY = Path("node_modules") / ".vite"
+VITE_STARTUP_BUNDLE_METADATA = VITE_CACHE_DIRECTORY / "deps" / "_metadata.json"
+VITE_STARTUP_BUNDLE_TIMEOUT_SECONDS = 120
+VITE_LATE_DEPENDENCIES_PATTERN = re.compile(r"dependenc(?:y|ies) optimized: (.+)$", re.MULTILINE)
+VITE_DEPENDENCY_RELOAD_MESSAGE = "optimized dependencies changed. reloading"
+
 _PIDS_LOCK = threading.Lock()
 _FEATURE_COMMAND_TIMEOUTS: contextvars.ContextVar[list[dict[str, Any]]] = contextvars.ContextVar(
     "feature_command_timeouts"
@@ -1170,6 +1176,32 @@ print(json.dumps(result))
     return json.loads(res["stdout"].strip().splitlines()[-1])
 
 
+def wait_for_vite_startup_dependency_bundle(
+    app_dir: Path, proc: subprocess.Popen, timeout_seconds: float
+) -> bool:
+    metadata_path = app_dir / VITE_STARTUP_BUNDLE_METADATA
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if metadata_path.is_file():
+            return True
+        if proc.poll() is not None:
+            return False
+        time.sleep(0.2)
+    return False
+
+
+def find_vite_first_load_reoptimization(dev_log_text: str) -> dict[str, Any]:
+    late_dependencies = [
+        name.strip()
+        for match in VITE_LATE_DEPENDENCIES_PATTERN.finditer(dev_log_text)
+        for name in match.group(1).split(",")
+    ]
+    return {
+        "late_optimized_dependencies": late_dependencies,
+        "reloaded_for_optimized_dependencies": VITE_DEPENDENCY_RELOAD_MESSAGE in dev_log_text,
+    }
+
+
 @records_command_timeouts
 def cmd_web(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
@@ -1232,6 +1264,7 @@ def cmd_web(args: argparse.Namespace) -> int:
         dev_log_path = evidence_dir / "web-start.log"
         dev_env = os.environ.copy()
         dev_env["BROWSER"] = "none"
+        dev_env["NO_COLOR"] = "1"
         dev_env["PORT"] = str(dev_port)
         is_vite = (app_dir / "vite.config.js").is_file() or (app_dir / "vite.config.ts").is_file()
         dev_cmd = (
@@ -1239,6 +1272,8 @@ def cmd_web(args: argparse.Namespace) -> int:
             if is_vite
             else ["yarn", "web:start"]
         )
+        if is_vite:
+            shutil.rmtree(app_dir / VITE_CACHE_DIRECTORY, ignore_errors=True)
         with dev_log_path.open("w", encoding="utf-8") as log_fh:
             proc = subprocess.Popen(
                 dev_cmd,
@@ -1251,18 +1286,22 @@ def cmd_web(args: argparse.Namespace) -> int:
             register_pid(run_dir, proc.pid, "web-dev-server", dev_port)
             try:
                 ready = False
-                for _ in range(90):
-                    if proc.poll() is not None:
-                        break
-                    try:
-                        with urllib.request.urlopen(
-                            f"http://127.0.0.1:{dev_port}/", timeout=1
-                        ) as resp:
-                            if resp.status == 200:
-                                ready = True
-                                break
-                    except Exception:
-                        time.sleep(0.5)
+                bundled = not is_vite or wait_for_vite_startup_dependency_bundle(
+                    app_dir, proc, VITE_STARTUP_BUNDLE_TIMEOUT_SECONDS
+                )
+                if bundled:
+                    for _ in range(90):
+                        if proc.poll() is not None:
+                            break
+                        try:
+                            with urllib.request.urlopen(
+                                f"http://127.0.0.1:{dev_port}/", timeout=1
+                            ) as resp:
+                                if resp.status == 200:
+                                    ready = True
+                                    break
+                        except Exception:
+                            time.sleep(0.5)
 
                 if ready:
                     dev_browser = inspect_web_url_with_playwright(
@@ -1271,6 +1310,15 @@ def cmd_web(args: argparse.Namespace) -> int:
                         evidence_dir / "web-dev.png",
                         evidence_dir / "web-dev.snapshot.txt",
                     )
+                elif not bundled:
+                    dev_browser = {
+                        "url": f"http://127.0.0.1:{dev_port}/",
+                        "passed": False,
+                        "error": (
+                            f"Vite did not write {VITE_STARTUP_BUNDLE_METADATA} within "
+                            f"{VITE_STARTUP_BUNDLE_TIMEOUT_SECONDS} s of starting (poll={proc.poll()})"
+                        ),
+                    }
                 else:
                     dev_browser = {
                         "url": f"http://127.0.0.1:{dev_port}/",
@@ -1280,6 +1328,12 @@ def cmd_web(args: argparse.Namespace) -> int:
             finally:
                 terminate_process_group(proc.pid, proc)
                 unregister_pid(run_dir, proc.pid)
+        dev_browser.update(find_vite_first_load_reoptimization(dev_log_path.read_text(encoding="utf-8")))
+        dev_browser["passed"] = (
+            bool(dev_browser.get("passed"))
+            and not dev_browser["late_optimized_dependencies"]
+            and not dev_browser["reloaded_for_optimized_dependencies"]
+        )
         result["dev_browser"] = dev_browser
         passed = passed and bool(dev_browser.get("passed"))
 

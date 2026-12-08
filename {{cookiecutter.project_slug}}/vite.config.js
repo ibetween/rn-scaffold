@@ -57,6 +57,8 @@ function jsxInJsPlugin() {
   };
 }
 
+const reactNativeWebPackage = 'react-native-web';
+
 const webExtensions = [
   '.web.tsx',
   '.web.ts',
@@ -88,7 +90,7 @@ module.exports = defineConfig(({mode}) => ({
     alias: [
       {
         find: /^react-native$/,
-        replacement: 'react-native-web',
+        replacement: reactNativeWebPackage,
       },
       {
         find: /^react-native-reanimated\/src\/(.*)/,
@@ -113,12 +115,14 @@ module.exports = defineConfig(({mode}) => ({
     ],
   },
   optimizeDeps: {
+    include: [reactNativeWebPackage],
     exclude: ['react-native'],
     rolldownOptions: {
+      plugins: [importGlobMetaPlugin()],
       resolve: {
         extensions: webExtensions,
         alias: {
-          'react-native': 'react-native-web',
+          'react-native': reactNativeWebPackage,
         },
       },
       moduleTypes: {
