@@ -175,6 +175,8 @@ yarn web:start
 
 This will start a local Vite development server so that you can iterate and preview your changes. Visit it at [localhost:5173](http://localhost:5173) (or pass `--port <port>` to override the port).
 
+Vite pre-bundles the packages your app imports when the server starts, following the glob imports that discover screens and modules. If the terminal shows `dependency optimized: <package>` or `optimized dependencies changed. reloading` after you open the page, Vite missed that package at startup and reloaded the page once it found it. That happens when a package is reached only through an alias such as `react-native` → `react-native-web`; add it to `optimizeDeps.include` in `vite.config.js`. Run `yarn web:start --force` to rebuild the dependency cache from scratch.
+
 To build the production web bundle into `dist/`, run:
 
 ```sh

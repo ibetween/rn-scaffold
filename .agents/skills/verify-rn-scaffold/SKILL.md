@@ -116,6 +116,7 @@ Proof artifacts are written outside `$RUN_DIR` under `$EVIDENCE_DIR` (default `/
 
 Proof standards:
 - Drive real user entry points across all three target platforms (`cookiecutter`, `yarn`, Chrome, iOS Simulator, Android Emulator) — never stub Webpack, Metro, Xcode, or Gradle.
+- On web, the dev server must render on the first page load from an empty Vite cache, with no dependency optimized late and no forced reload (see [`features/web-app.md`](./features/web-app.md)).
 - Confirm observable end states: visible header (`Your App`), welcome text (`Welcome to your brand new app!`), FontAwesome (`\uf1a8`) and Icomoon (`\ue905`) icons, live process health, zero RedBox/fatal errors, screenshots, and on iOS a visible lone letter "I" after an empty `Text` in the same style (see [`features/ios-app.md`](./features/ios-app.md)).
 - When host SDKs or virtual devices are absent, report `verified-unreachable` with the attempted command and missing prerequisite; never claim full native build or runtime coverage from syntax checks alone.
 
@@ -148,3 +149,5 @@ Each platform command terminates only the servers, apps, simulators, and emulato
 
   Expect exit code `1`, `ios-app/result.json` with `"status": "failed"` and an `error` naming `xcrun simctl launch`, the teardown `simctl terminate` listed with `"fails_feature": false`, and `summary.json` with `"ios": 1`.
 - [`features/README.md`](./features/README.md) — maintained user-facing feature map covering all six verification journeys.
+- [`scripts/rehearse_vite_late_dependency.py`](./scripts/rehearse_vite_late_dependency.py) — proves in a launched app that the web dev check fails when Vite's startup scan misses `react-native-web`, then passes once `vite.config.js` is restored (see [`features/web-app.md`](./features/web-app.md)).
+- [`scripts/test_web_dev_server.py`](./scripts/test_web_dev_server.py) — unit tests for the `web` feature's wait for Vite's startup dependency bundle and its check of the Vite dev server log for dependencies optimized after startup. The same `unittest discover` command runs them; run it after changing either.
