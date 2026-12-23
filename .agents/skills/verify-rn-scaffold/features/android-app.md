@@ -6,7 +6,7 @@ The Android app journey proves that a generated project configures Gradle 9.4.1 
 
 - `android-gradle-config` starts Gradle `9.4.1` via `./gradlew --version` and configures `:app` plus all autolinked Android libraries via `./gradlew :app:tasks`.
 - `android-apk-build` compiles `android/app/build/outputs/apk/debug/app-debug.apk` with `compileSdkVersion = 37` and `buildToolsVersion = "37.0.0"`.
-- `android-emulator-launch` boots an AVD headlessly on a free console port, wires `adb reverse` and `debug_http_host` to an ephemeral Metro port, installs and starts `com.<slug>/.MainActivity`, asserts visible UI text and icon glyphs via `uiautomator dump`, and captures a screenshot.
+- `android-emulator-launch` boots an AVD headlessly on a free console port, wires `adb reverse` and `debug_http_host` to an ephemeral Metro port, installs and starts `com.<slug>/.MainActivity`, asserts visible UI text and icon glyphs via `uiautomator dump`, captures a screenshot, and then backgrounds the app until `mHaveState=true` and `state=STOPPED`, kills the process with `adb shell am kill com.<slug>`, relaunches via the launcher intent without `FLAG_ACTIVITY_CLEAR_TASK`, and asserts the app reopens cleanly on the first tap with zero `AndroidRuntime` or `ReactNativeJS` errors in `logcat`.
 
 ## How to get to it (user POV)
 
@@ -21,9 +21,9 @@ Preconditions:
 - JDK 17 is active and `$ANDROID_HOME` contains `platforms/android-37.0` (or `android-37`), `build-tools/37.0.0`, `ndk/27.1.12297006`, `adb`, `emulator`, and at least one configured AVD (for example `rn_scaffold_api33`) or attached ADB device (`doctor.host.android_sdk.live_emulator_ready == true`).
 
 - **Build APK and run on Android Emulator.** Run `.agents/skills/verify-rn-scaffold/scripts/verify_rn_scaffold.py android --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"`. Pass `--android-avd <name>`, `--android-serial <serial>`, or `--android-abi all` to override defaults (default ABI matches the host architecture for fast single-ABI native builds).
-- **Confirm observable state.** Exit code `0` confirms `assemble_debug.status == "passed"`, `live_emulator.status == "passed"`, `app_pid` is non-empty, `has_header == true` (`Your App`), `has_welcome_text == true` (`Welcome to your brand new app!`), `has_fontawesome_glyph == true` (`\uf1a8`), `has_icomoon_glyph == true` (`\ue905`), and `has_redbox == false`.
-- **Inspect screenshot and hierarchy.** Open `$EVIDENCE_DIR/android-app/android-emulator.png` and `$EVIDENCE_DIR/android-app/android-ui.xml`.
-- **Proof.** Retain `$EVIDENCE_DIR/android-app/result.json`, `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, and `android-emulator.png`.
+- **Confirm observable state.** Exit code `0` confirms `assemble_debug.status == "passed"`, `live_emulator.status == "passed"`, `app_pid` is non-empty, `has_header == true` (`Your App`), `has_welcome_text == true` (`Welcome to your brand new app!`), `has_fontawesome_glyph == true` (`\uf1a8`), `has_icomoon_glyph == true` (`\ue905`), `has_redbox == false`, and `reopen_after_background_kill.status == "passed"` (new PID after `am kill`, welcome text rendered on first launch, empty `fatal_errors`).
+- **Inspect screenshot and hierarchy.** Open `$EVIDENCE_DIR/android-app/android-emulator.png`, `$EVIDENCE_DIR/android-app/android-ui.xml`, `$EVIDENCE_DIR/android-app/android-reopen-after-background-kill.png`, and `$EVIDENCE_DIR/android-app/android-reopen-ui.xml`.
+- **Proof.** Retain `$EVIDENCE_DIR/android-app/result.json`, `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, `android-emulator.png`, `android-reopen-launch.log`, `android-reopen-logcat.log`, `android-reopen-ui.xml`, and `android-reopen-after-background-kill.png`.
 
 ## Gotchas
 

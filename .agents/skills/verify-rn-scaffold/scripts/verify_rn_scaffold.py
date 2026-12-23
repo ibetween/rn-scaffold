@@ -1859,6 +1859,273 @@ def cmd_ios(args: argparse.Namespace) -> int:
     return write_feature_result(evidence_dir, result)
 
 
+def read_main_activity_record(activities_dump: str, package_name: str) -> str:
+    marker = f"mActivityComponent={package_name}/.MainActivity"
+    start = activities_dump.find(marker)
+    if start == -1:
+        return ""
+    rest = activities_dump[start + len(marker) :]
+    match = re.search(r"\n\s*\* (?:Hist|Task|ActivityRecord)\b", rest)
+    return rest if match is None else rest[: match.start()]
+
+
+def read_android_fatal_lines(logcat_output: str) -> list[str]:
+    return [
+        line
+        for line in logcat_output.splitlines()
+        if "E AndroidRuntime:" in line or "E ReactNativeJS:" in line
+    ]
+
+
+def dump_android_ui_texts(
+    adb_bin: str,
+    serial: str,
+    ui_xml_path: Path,
+    timeout_seconds: int = 30,
+    expected_text: str | None = None,
+) -> list[str]:
+    text_nodes: list[str] = []
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        dump_res = run_cmd(
+            [adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
+            timeout=30,
+            timeout_fails_feature=False,
+        )
+        if dump_res["exit_code"] != 0:
+            time.sleep(1)
+            continue
+        pull_res = run_cmd(
+            [adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)],
+            timeout=20,
+            timeout_fails_feature=False,
+        )
+        if pull_res["exit_code"] == 0 and ui_xml_path.is_file():
+            try:
+                tree = ET.parse(ui_xml_path)
+                text_nodes = [
+                    node.attrib["text"]
+                    for node in tree.iter("node")
+                    if node.attrib.get("text")
+                ]
+            except ET.ParseError:
+                text_nodes = []
+            if expected_text is None or any(expected_text in t for t in text_nodes):
+                break
+        time.sleep(1)
+    return text_nodes
+
+
+def verify_android_reopen_after_background_kill(
+    adb_bin: str,
+    serial: str,
+    package_name: str,
+    initial_pid: str,
+    evidence_dir: Path,
+) -> dict[str, Any]:
+    run_cmd([adb_bin, "-s", serial, "logcat", "-c"], timeout=15, timeout_fails_feature=False)
+    run_cmd(
+        [
+            adb_bin,
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.HOME",
+        ],
+        timeout=20,
+    )
+
+    saved_state_confirmed = False
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        window_res = run_cmd(
+            [adb_bin, "-s", serial, "shell", "dumpsys", "window"],
+            timeout=15,
+            timeout_fails_feature=False,
+        )
+        focus_match = re.search(r"mCurrentFocus=(.*)", window_res["stdout"])
+        focused = focus_match.group(1) if focus_match else ""
+        if f"{package_name}/" not in focused:
+            activities_res = run_cmd(
+                [adb_bin, "-s", serial, "shell", "dumpsys", "activity", "activities"],
+                timeout=15,
+                timeout_fails_feature=False,
+            )
+            record = read_main_activity_record(activities_res["stdout"], package_name)
+            if "mHaveState=true" in record and "state=STOPPED" in record:
+                saved_state_confirmed = True
+                break
+        time.sleep(0.25)
+
+    if not saved_state_confirmed:
+        return {
+            "status": "failed",
+            "initial_pid": initial_pid,
+            "saved_state_confirmed": False,
+            "process_killed": False,
+            "error": f"{package_name}/.MainActivity did not reach state=STOPPED with mHaveState=true in background",
+        }
+
+    run_cmd([adb_bin, "-s", serial, "shell", "am", "kill", package_name], timeout=20)
+    process_killed = False
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        pid_res = run_cmd(
+            [adb_bin, "-s", serial, "shell", "pidof", package_name],
+            timeout=15,
+            timeout_fails_feature=False,
+        )
+        if not pid_res["stdout"].strip():
+            process_killed = True
+            break
+        time.sleep(0.25)
+
+    if not process_killed:
+        return {
+            "status": "failed",
+            "initial_pid": initial_pid,
+            "saved_state_confirmed": True,
+            "process_killed": False,
+            "error": f"Background process for {package_name} did not exit after am kill",
+        }
+
+    relaunch_res = run_cmd(
+        [
+            adb_bin,
+            "-s",
+            serial,
+            "shell",
+            "am",
+            "start",
+            "-W",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-n",
+            f"{package_name}/.MainActivity",
+        ],
+        timeout=30,
+    )
+    write_command_log(evidence_dir / "android-reopen-launch.log", relaunch_res)
+
+    reopened_pid: str | None = None
+    rendered = False
+    fatal_lines: list[str] = []
+    logcat_path = evidence_dir / "android-reopen-logcat.log"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        logcat_res = run_cmd(
+            [adb_bin, "-s", serial, "logcat", "-d", "-s", "AndroidRuntime:E", "ReactNativeJS:E"],
+            timeout=15,
+            timeout_fails_feature=False,
+        )
+        fatal_lines = read_android_fatal_lines(logcat_res["stdout"])
+        if fatal_lines:
+            logcat_path.write_text(logcat_res["stdout"], encoding="utf-8")
+            return {
+                "status": "failed",
+                "initial_pid": initial_pid,
+                "reopened_pid": reopened_pid,
+                "saved_state_confirmed": True,
+                "process_killed": True,
+                "fatal_errors": fatal_lines[:10],
+                "logcat": str(logcat_path),
+                "error": fatal_lines[0],
+            }
+
+        pid_res = run_cmd(
+            [adb_bin, "-s", serial, "shell", "pidof", package_name],
+            timeout=15,
+            timeout_fails_feature=False,
+        )
+        current_pid = pid_res["stdout"].strip().split()[0] if pid_res["stdout"].strip() else ""
+        if current_pid and current_pid != initial_pid:
+            window_res = run_cmd(
+                [adb_bin, "-s", serial, "shell", "dumpsys", "window"],
+                timeout=15,
+                timeout_fails_feature=False,
+            )
+            focus_match = re.search(r"mCurrentFocus=(.*)", window_res["stdout"])
+            focused = focus_match.group(1) if focus_match else ""
+            if f"{package_name}/{package_name}.MainActivity" in focused:
+                top_res = run_cmd(
+                    [adb_bin, "-s", serial, "shell", "dumpsys", "activity", "top"],
+                    timeout=15,
+                    timeout_fails_feature=False,
+                )
+                if "ScreenFragment{" in top_res["stdout"] and "ReactTextView{" in top_res["stdout"]:
+                    reopened_pid = current_pid
+                    rendered = True
+                    break
+        time.sleep(0.5)
+
+    final_logcat_res = run_cmd(
+        [adb_bin, "-s", serial, "logcat", "-d", "-s", "AndroidRuntime:E", "ReactNativeJS:E"],
+        timeout=15,
+        timeout_fails_feature=False,
+    )
+    logcat_path.write_text(final_logcat_res["stdout"], encoding="utf-8")
+    fatal_lines = read_android_fatal_lines(final_logcat_res["stdout"])
+
+    reopen_ui_path = evidence_dir / "android-reopen-ui.xml"
+    text_nodes: list[str] = []
+    screenshot_path = evidence_dir / "android-reopen-after-background-kill.png"
+    if rendered and not fatal_lines:
+        text_nodes = dump_android_ui_texts(
+            adb_bin,
+            serial,
+            reopen_ui_path,
+            timeout_seconds=20,
+            expected_text="Welcome to your brand new app!",
+        )
+        device_screenshot_path = "/sdcard/rn-scaffold-reopen.png"
+        shot_res = run_cmd(
+            [adb_bin, "-s", serial, "shell", "screencap", "-p", device_screenshot_path],
+            timeout=30,
+        )
+        if shot_res["exit_code"] == 0:
+            run_cmd([adb_bin, "-s", serial, "pull", device_screenshot_path, str(screenshot_path)], timeout=30)
+
+    has_welcome = any("Welcome to your brand new app!" in t for t in text_nodes)
+    has_redbox = any("Unable to load script" in t for t in text_nodes)
+    reopen_ok = (
+        relaunch_res["exit_code"] == 0
+        and rendered
+        and bool(reopened_pid)
+        and not fatal_lines
+        and has_welcome
+        and not has_redbox
+        and screenshot_path.is_file()
+        and screenshot_path.stat().st_size > 10000
+    )
+    info: dict[str, Any] = {
+        "status": "passed" if reopen_ok else "failed",
+        "initial_pid": initial_pid,
+        "reopened_pid": reopened_pid,
+        "saved_state_confirmed": True,
+        "process_killed": True,
+        "rendered": rendered,
+        "has_welcome_text": has_welcome,
+        "has_redbox": has_redbox,
+        "fatal_errors": fatal_lines[:10],
+        "logcat": str(logcat_path),
+        "ui_xml": str(reopen_ui_path) if reopen_ui_path.is_file() else None,
+        "screenshot": str(screenshot_path) if screenshot_path.is_file() else None,
+    }
+    if not reopen_ok and fatal_lines:
+        info["error"] = fatal_lines[0]
+    elif not reopen_ok and not rendered:
+        info["error"] = f"{package_name}/.MainActivity did not reopen with ScreenFragment after background kill"
+    return info
+
+
 @records_command_timeouts
 def cmd_android(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).resolve()
@@ -1957,8 +2224,11 @@ def cmd_android(args: argparse.Namespace) -> int:
     requested_avd = getattr(args, "android_avd", None)
     avds = host["android_sdk"]["avds"]
     attached_online = [d["serial"] for d in host["android_sdk"]["attached_devices"] if d["state"] == "device"]
+    attached_emulators = [s for s in attached_online if s.startswith("emulator-")]
 
-    serial: str | None = requested_serial or (attached_online[0] if attached_online else None)
+    serial: str | None = requested_serial or (
+        None if requested_avd else (attached_emulators[0] if attached_emulators else None)
+    )
     avd_to_boot: str | None = None
     if not serial:
         if requested_avd:
@@ -2075,43 +2345,36 @@ def cmd_android(args: argparse.Namespace) -> int:
             live_info["debug_http_host_configured"] = prefs_ok
             run_cmd([adb_bin, "-s", serial, "shell", "am", "force-stop", package_name], timeout=20)
             start_res = run_cmd(
-                [adb_bin, "-s", serial, "shell", "am", "start", "-W", "-n", f"{package_name}/.MainActivity"],
+                [
+                    adb_bin,
+                    "-s",
+                    serial,
+                    "shell",
+                    "am",
+                    "start",
+                    "-W",
+                    "-a",
+                    "android.intent.action.MAIN",
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "-n",
+                    f"{package_name}/.MainActivity",
+                ],
                 timeout=30,
             )
             write_command_log(evidence_dir / "android-launch.log", start_res)
 
             ui_xml_path = evidence_dir / "android-ui.xml"
-            text_nodes: list[str] = []
-            for _ in range(30):
-                dump_res = run_cmd(
-                    [adb_bin, "-s", serial, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"],
-                    timeout=30,
-                    timeout_fails_feature=False,
-                )
-                if dump_res["exit_code"] != 0:
-                    time.sleep(1)
-                    continue
-                pull_res = run_cmd(
-                    [adb_bin, "-s", serial, "pull", "/sdcard/window_dump.xml", str(ui_xml_path)],
-                    timeout=20,
-                    timeout_fails_feature=False,
-                )
-                if pull_res["exit_code"] == 0 and ui_xml_path.is_file():
-                    try:
-                        tree = ET.parse(ui_xml_path)
-                        text_nodes = [
-                            node.attrib["text"]
-                            for node in tree.iter("node")
-                            if node.attrib.get("text")
-                        ]
-                    except ET.ParseError:
-                        text_nodes = []
-                    if any("Welcome to your brand new app!" in t for t in text_nodes):
-                        break
-                time.sleep(1)
+            text_nodes = dump_android_ui_texts(
+                adb_bin,
+                serial,
+                ui_xml_path,
+                timeout_seconds=30,
+                expected_text="Welcome to your brand new app!",
+            )
 
             pid_res = run_cmd([adb_bin, "-s", serial, "shell", "pidof", package_name], timeout=15)
-            app_pid = pid_res["stdout"].strip()
+            app_pid = pid_res["stdout"].strip().split()[0] if pid_res["stdout"].strip() else ""
 
             screenshot_path = evidence_dir / "android-emulator.png"
             device_screenshot_path = "/sdcard/rn-scaffold-screen.png"
@@ -2127,7 +2390,7 @@ def cmd_android(args: argparse.Namespace) -> int:
             has_icomoon = any("\ue905" in t for t in text_nodes)
             has_redbox = any("Unable to load script" in t for t in text_nodes)
 
-            live_ok = (
+            initial_live_ok = (
                 rev_res["exit_code"] == 0
                 and install_res["exit_code"] == 0
                 and start_res["exit_code"] == 0
@@ -2140,6 +2403,12 @@ def cmd_android(args: argparse.Namespace) -> int:
                 and screenshot_path.is_file()
                 and screenshot_path.stat().st_size > 10000
             )
+            reopen_info: dict[str, Any] | None = None
+            if initial_live_ok:
+                reopen_info = verify_android_reopen_after_background_kill(
+                    adb_bin, serial, package_name, app_pid, evidence_dir
+                )
+            live_ok = initial_live_ok and bool(reopen_info and reopen_info.get("status") == "passed")
             live_info.update(
                 {
                     "status": "passed" if live_ok else "failed",
@@ -2152,6 +2421,7 @@ def cmd_android(args: argparse.Namespace) -> int:
                     "ui_text_nodes": text_nodes,
                     "ui_xml": str(ui_xml_path) if ui_xml_path.is_file() else None,
                     "screenshot": str(screenshot_path) if screenshot_path.is_file() else None,
+                    "reopen_after_background_kill": reopen_info,
                 }
             )
     finally:
