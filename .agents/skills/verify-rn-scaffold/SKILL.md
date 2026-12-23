@@ -112,7 +112,7 @@ Proof artifacts are written outside `$RUN_DIR` under `$EVIDENCE_DIR` (default `/
 - `web-app/` — `web-build.log`, `web-prod.png`, `web-prod.snapshot.txt`, plus `web-start.log`, `web-dev.png`, and `web-dev.snapshot.txt` when `--include-dev-server` is set, and `result.json`.
 - `metro-bundling/` — `bundle-android.log`, `bundle-ios.log`, `metro-server.log`, `result.json`.
 - `ios-app/` — `ios-podfile-syntax.log`, `ios-info-plist.log`, `ios-pbxproj.log`, `ios-pod-install.log`, `ios-xcodebuild.log`, `ios-sim-boot.log`, `ios-metro.log`, `ios-sim-launch.log`, `ios-sim-app.log`, `ios-simulator.png`, `ios-text-probe-metro.log`, `ios-text-probe-launch.log`, `ios-text-probe.png`, `result.json`.
-- `android-app/` — `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, `android-emulator.png`, `result.json`.
+- `android-app/` — `gradle-version.log`, `gradle-tasks.log`, `gradle-assemble-debug.log`, `android-emulator.log`, `android-metro.log`, `android-launch.log`, `android-ui.xml`, `android-emulator.png`, `android-reopen-launch.log`, `android-reopen-logcat.log`, `android-reopen-ui.xml`, `android-reopen-after-background-kill.png`, `result.json`.
 
 Proof standards:
 - Drive real user entry points across all three target platforms (`cookiecutter`, `yarn`, Chrome, iOS Simulator, Android Emulator) — never stub Webpack, Metro, Xcode, or Gradle.
@@ -151,3 +151,4 @@ Each platform command terminates only the servers, apps, simulators, and emulato
 - [`features/README.md`](./features/README.md) — maintained user-facing feature map covering all six verification journeys.
 - [`scripts/rehearse_vite_late_dependency.py`](./scripts/rehearse_vite_late_dependency.py) — proves in a launched app that the web dev check fails when Vite's startup scan misses `react-native-web`, then passes once `vite.config.js` is restored (see [`features/web-app.md`](./features/web-app.md)).
 - [`scripts/test_web_dev_server.py`](./scripts/test_web_dev_server.py) — unit tests for the `web` feature's wait for Vite's startup dependency bundle and its check of the Vite dev server log for dependencies optimized after startup. The same `unittest discover` command runs them; run it after changing either.
+- [`scripts/test_android_reopen.py`](./scripts/test_android_reopen.py) — unit tests for the `android` feature's background-kill reopen check (`read_main_activity_record`, `read_android_fatal_lines`, and `verify_android_reopen_after_background_kill`). Run with the same `unittest discover` command.

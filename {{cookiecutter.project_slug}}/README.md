@@ -102,6 +102,8 @@ npm run android
 yarn android
 ```
 
+`android/app/src/main/java/com/{{cookiecutter.project_slug}}/MainActivity.kt` installs `RNScreensFragmentFactory()` on `supportFragmentManager` before `super.onCreate(savedInstanceState)` so reopening the app after Android kills a long-idle backgrounded process detaches restored `react-native-screens` fragments cleanly instead of crashing with `Screen fragments should never be restored`. Keep that `onCreate` override when editing `MainActivity.kt`; `scripts/androidConfig.test.js` checks it.
+
 ### iOS
 
 For iOS, remember to install CocoaPods dependencies (this only needs to be run on first clone or after updating native deps).
